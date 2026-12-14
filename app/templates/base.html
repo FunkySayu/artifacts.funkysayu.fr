@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}ai-artifacts{% endblock %}</title>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="/"><span class="brand-glyph">&#x2B22;</span> ai-artifacts</a>
+  <div class="spacer"></div>
+  {% if user %}
+  <span class="who" title="{{ user.groups | join(', ') }}">{{ user.label }}</span>
+  <a class="btn ghost sm" href="/tokens" title="API tokens for agents">API keys</a>
+  <form method="post" action="/logout" class="inline-form">
+    <button class="btn ghost sm" type="submit">Sign out</button>
+  </form>
+  {% endif %}
+</header>
+{% block flash %}{% endblock %}
+<main class="page">
+{% block content %}{% endblock %}
+</main>
+
+<dialog id="upload-modal" class="modal">
+  <form method="post" enctype="multipart/form-data" class="modal-body">
+    <h2>Upload artifact</h2>
+    <label>File
+      <input type="file" name="file" required>
+    </label>
+    <label>Title
+      <input type="text" name="title" placeholder="defaults to filename">
+    </label>
+    <div class="row2">
+      <label>Short name <small>(optional, ≥3 chars)</small>
+        <input type="text" name="short_name" pattern="[a-z0-9][a-z0-9_-]{2,62}" placeholder="e.g. q3-report">
+      </label>
+      <label>Visibility
+        <select name="visibility">
+          <option value="public">Public (ai-lab can browse)</option>
+          <option value="private">Private (only me)</option>
+        </select>
+      </label>
+    </div>
+    <label>Tags <small>(comma separated)</small>
+      <input type="text" name="tags" placeholder="reports, q3">
+    </label>
+    <label>Description
+      <textarea name="description" rows="2"></textarea>
+    </label>
+    <div class="modal-actions">
+      <button type="button" class="btn ghost" data-close-modal>Cancel</button>
+      <button type="submit" class="btn primary">Upload</button>
+    </div>
+  </form>
+</dialog>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

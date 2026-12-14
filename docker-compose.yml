@@ -1,0 +1,31 @@
+services:
+  ai-artifacts:
+    build: .
+    image: ai-artifacts:latest
+    container_name: ai-artifacts
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8090:8080"          # expose on loopback; put a reverse proxy in front
+    environment:
+      # ---- required in authentik mode ----
+      AUTHENTIK_ISSUER: ${AUTHENTIK_ISSUER:?set in .env}
+      AUTHENTIK_CLIENT_ID: ${AUTHENTIK_CLIENT_ID:?set in .env}
+      AUTHENTIK_CLIENT_SECRET: ${AUTHENTIK_CLIENT_SECRET:?set in .env}
+      # ---- strongly recommended ----
+      SECRET_KEY: ${SECRET_KEY:?set in .env}
+      BASE_URL: ${BASE_URL:-}            # e.g. https://artifacts.example.com
+      # ---- optional ----
+      ALLOWED_GROUP: ${ALLOWED_GROUP:-ai-lab}
+      AUTHENTIK_GROUP_CLAIMS: ${AUTHENTIK_GROUP_CLAIMS:-groups,memberOf}
+      ADMIN_GROUP: ${ADMIN_GROUP:-}
+      AUTH_MODE: ${AUTH_MODE:-authentik}
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-25}
+      SESSION_HOURS: ${SESSION_HOURS:-12}
+      # ---- optional: signed-header auth from Open WebUI ----
+      OPENWEBUI_HMAC_SECRET: ${OPENWEBUI_HMAC_SECRET:-}
+      OPENWEBUI_GROUPS: ${OPENWEBUI_GROUPS:-ai-lab}
+    volumes:
+      - artifacts-data:/srv/ai-artifacts/data
+
+volumes:
+  artifacts-data:

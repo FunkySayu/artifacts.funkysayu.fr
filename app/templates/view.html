@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+{% block title %}{{ meta.title }} — ai-artifacts{% endblock %}
+
+{% block content %}
+<div class="view-head">
+  <div class="view-title-block">
+    <div class="crumbs"><a href="/">&larr; all artifacts</a></div>
+    <h1>{{ meta.title }}</h1>
+    <div class="meta-line">
+      <span class="badge mime-{{ meta.mime_type | replace('/', '-') | replace('+', '') }}">{{ meta.mime_type }}</span>
+      {% if meta.visibility == 'private' %}<span class="badge lock">private</span>{% endif %}
+      <span class="mono dim">uid {{ meta.uid }}</span>
+      {% if meta.short_name %}<span class="mono dim">/<span class="hl">{{ meta.short_name }}</span></span>{% endif %}
+      <span class="dim">{{ meta.size_bytes | filesizeformat }}</span>
+      <span class="dim">by @{{ meta.owner_username }}</span>
+    </div>
+    {% if meta.description %}<p class="description">{{ meta.description }}</p>{% endif %}
+    {% if meta.tags %}<div class="tags">{% for t in meta.tags %}<span class="tag">#{{ t }}</span>{% endfor %}</div>{% endif %}
+  </div>
+
+  <div class="view-actions">
+    <button class="btn primary sm" data-copy="{{ app_url }}">Copy link</button>
+    {% if meta.short_name %}<button class="btn ghost sm" data-copy="{{ origin }}/{{ meta.short_name }}">Copy short link</button>{% endif %}
+    <a class="btn ghost sm" href="{{ raw_url }}" target="_blank" rel="noopener">Raw</a>
+    <a class="btn ghost sm" href="{{ raw_url }}?download=1">Download</a>
+    {% if meta.mime_type == 'text/html' %}
+    <a class="btn ghost sm" href="{{ iframe_url }}?scripts=1" target="_blank" rel="noopener" title="Open with JS enabled (less strict sandbox)">Open full</a>
+    {% endif %}
+    {% if meta.owner_username == user.username %}
+    <form method="post" action="/a/{{ meta.uid }}/delete" class="inline-form" data-confirm="Delete this artifact?">
+      <button class="btn danger sm" type="submit">Delete</button>
+    </form>
+    {% endif %}
+  </div>
+</div>
+
+<div class="viewer">
+  {% if meta.mime_type == 'text/html' %}
+    <div class="viewer-toolbar">
+      <label class="toggle"><input type="checkbox" id="html-sandbox-scripts" data-iframe-src="{{ iframe_url }}"> <span>Enable scripts in preview</span></label>
+      <span class="dim">Preview runs in a locked-down sandbox (no access to this site).</span>
+    </div>
+    <iframe class="frame" id="html-frame" sandbox="allow-popups" src="{{ iframe_url }}" title="{{ meta.title }}"></iframe>
+
+  {% elif rendered_markdown is not none %}
+    <article class="markdown-body">{{ rendered_markdown | safe }}</article>
+
+  {% elif meta.mime_type == 'text/plain' %}
+    {% if too_large_to_preview %}
+      <div class="empty"><p>File too large to preview inline — use Raw or Download.</p></div>
+    {% else %}
+      <pre class="code">{{ body_text }}</pre>
+    {% endif %}
+
+  {% elif meta.mime_type == 'application/json' %}
+    <pre class="code">{{ pretty_json if pretty_json is not none else body_text }}</pre>
+
+  {% elif meta.mime_type.startswith('image/') %}
+    <div class="image-wrap"><img src="{{ raw_url }}" alt="{{ meta.title }}"></div>
+
+  {% else %}
+    <div class="empty"><p>No inline preview for {{ meta.mime_type }}.</p></div>
+  {% endif %}
+</div>
+{% endblock %}
