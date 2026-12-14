@@ -48,7 +48,7 @@ AUTH_MODE=mock SECRET_KEY=dev DATA_DIR=./data .venv/bin/uvicorn app.main:app --p
 Every push to `main` is built and published by GitHub Actions to:
 
 ```
-ghcr.io/<owner>/ai-artifacts:latest
+ghcr.io/funkysayu/ai-artifacts:latest
 ```
 
 One-time login on your server (the image package defaults to private;
@@ -65,13 +65,13 @@ docker run -d --name ai-artifacts --restart unless-stopped \
   -p 127.0.0.1:8090:8080 \
   --env-file .env \
   -v artifacts-data:/srv/ai-artifacts/data \
-  ghcr.io/<owner>/ai-artifacts:latest
+  ghcr.io/funkysayu/ai-artifacts:latest
 ```
 
 Updating later is a two-liner:
 
 ```bash
-docker pull ghcr.io/<owner>/ai-artifacts:latest
+docker pull ghcr.io/funkysayu/ai-artifacts:latest
 docker stop ai-artifacts && docker rm ai-artifacts   # then re-run the docker run above
 # or, with the compose file: change `image:` to the ghcr.io line and `docker compose up -d`
 ```
