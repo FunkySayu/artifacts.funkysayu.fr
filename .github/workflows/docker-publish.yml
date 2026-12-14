@@ -2,7 +2,8 @@ name: build-and-publish
 
 # Build the Docker image and publish to GitHub Container Registry on every
 # push to main. Pull on your server with:
-#   docker pull ghcr.io/<owner>/ai-artifacts:latest
+#   docker pull ghcr.io/funkysayu/ai-artifacts:latest
+# (if the package is private: docker login ghcr.io with a PAT that has read:packages)
 
 on:
   push:
@@ -11,7 +12,7 @@ on:
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}   # <owner>/<repo>, lowercased by GHCR
+  IMAGE_NAME: ai-artifacts
 
 jobs:
   build-push:
@@ -37,17 +38,41 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/${{ env.IMAGE_NAME }}
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
 
       - name: Build and push
+        id: build
+        continue-on-error: true
         uses: docker/build-push-action@v6
         with:
           context: .
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          # gha cache needs repo admin rights to provision; anonymous cache avoids that
-          cache-from: type=registry,ref=ghcr.io/${{ github.repository }}:cache
-          cache-to: type=registry,ref=ghcr.io/${{ github.repository }}:cache,mode=max,ignore-error=true
+
+      - name: Surface failure in run summary (public)
+        if: steps.build.outcome == 'failure'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          # download this job's logs via the API and paste error lines into the
+          # (public) run summary so the failure is diagnosable without admin access
+          LOG=$(mktemp)
+          curl -sSL -H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$REPO/actions/runs/$RUN_ID" -o /tmp/run.json || true
+          JOB_ID=$(python3 -c "import json;print(json.load(open('/tmp/run.json'))['jobs'][0]['id'])" 2>/dev/null || echo "")
+          if [ -n "$JOB_ID" ]; then
+            curl -sSL -H "Authorization: Bearer $TOKEN" \
+              "https://api.github.com/repos/$REPO/actions/jobs/$JOB_ID/logs" -o "$LOG" || true
+          fi
+          {
+            echo "### build-and-push failed — error lines from job log"
+            echo '```'
+            grep -iE "error|denied|fail|refused|unauthorized|forbidden" "$LOG" 2>/dev/null | tail -30 || echo "(could not fetch logs)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 1
