@@ -110,7 +110,7 @@ async def login(request: Request, next: str = "/"):
     if settings.auth_mode == "off":
         return RedirectResponse(next, status_code=302)
     try:
-        url, _ = auth.build_login_redirect(request, next_path=next or "/")
+        url, _ = await auth.build_login_redirect(request, next_path=next or "/")
     except Exception as exc:  # noqa: BLE001
         return _auth_error_page(request, f"Cannot start login: {exc}", status=500)
     return RedirectResponse(url, status_code=302)

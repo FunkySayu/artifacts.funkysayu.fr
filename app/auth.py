@@ -98,12 +98,19 @@ class Auth:
             issuer = f"{request.url.scheme}:{issuer}"
         return issuer.rstrip("/")
 
-    def build_login_redirect(self, request: Request, next_path: str = "/") -> tuple[str, str]:
+    async def build_login_redirect(self, request: Request, next_path: str = "/") -> tuple[str, str]:
         verifier = secrets.token_urlsafe(48)
         nonce = secrets.token_urlsafe(16)
         state = self._state_serializer.dumps({"next": next_path, "nonce": nonce, "verifier": verifier})
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+        # Use the authorization_endpoint from discovery — appending params to the
+        # issuer URL is NOT a valid OIDC endpoint and IdPs reject it (404).
+        doc = await self.discovery()
+        endpoint = doc["authorization_endpoint"]
         issuer = self.issuer_for_browser(request)
+        # Honour the {scheme} placeholder if the operator set it on the endpoint too.
+        if endpoint.startswith("{scheme}://"):
+            endpoint = endpoint.replace("{scheme}", request.url.scheme, 1)
         params = {
             "response_type": "code",
             "client_id": self.settings.authentik_client_id,
@@ -114,8 +121,8 @@ class Auth:
             "code_challenge": challenge,
             "code_challenge_method": "S256",
         }
-        sep = "&" if "?" in issuer else "?"
-        return f"{issuer}{sep}{urlencode(params)}", state
+        sep = "&" if "?" in endpoint else "?"
+        return f"{endpoint}{sep}{urlencode(params)}", state
 
     def parse_state(self, state: str) -> dict:
         try:
