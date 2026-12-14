@@ -144,7 +144,16 @@ class Auth:
             r = await client.post(doc["token_endpoint"], data=data,
                                   headers={"Content-Type": "application/x-www-form-urlencoded"})
         if r.status_code != 200:
-            raise DiscoveryError(f"Token exchange failed ({r.status_code}): {r.text[:400]}")
+            detail = r.text[:400]
+            hint = ""
+            if r.status_code == 400 and "invalid_client" in r.text:
+                hint = (
+                    " — Authentik rejected the client credentials. Check that "
+                    "AUTHENTIK_CLIENT_SECRET in .env is the provider's current secret "
+                    "(Providers -> your provider -> Client Secret); regenerate the secret in "
+                    "Authentik if it was ever rotated, then restart the container."
+                )
+            raise DiscoveryError(f"Token exchange failed ({r.status_code}): {detail}{hint}")
         tokens = r.json()
         id_token = tokens.get("id_token")
         if not id_token:

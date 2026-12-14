@@ -107,6 +107,12 @@ class Settings:
                 problems.append("AUTHENTIK_CLIENT_ID is not set")
             if not self.authentik_client_secret:
                 problems.append("AUTHENTIK_CLIENT_SECRET is not set")
+            elif self.authentik_client_secret.strip() in ("change-me", "changeme", "placeholder", ""):
+                problems.append(
+                    "AUTHENTIK_CLIENT_SECRET is still the placeholder value — copy the real secret "
+                    "from the Authentik provider (Providers -> <your provider> -> 'Client Secret' / "
+                    "the 'Show advanced options' section)"
+                )
         if not self.secret_key:
             problems.append("SECRET_KEY is not set (sessions will not survive restarts)")
         return problems
