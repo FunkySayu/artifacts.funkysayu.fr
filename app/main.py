@@ -105,7 +105,8 @@ def user_required(request: Request) -> User:
 @app.get("/login")
 async def login(request: Request, next: str = "/"):
     if settings.auth_mode == "mock":
-        return RedirectResponse(f"/mock/login?next={next}", status_code=302)
+        target = f"/mock/login?next={quote_plus(next)}"
+        return RedirectResponse(target, status_code=302)
     if settings.auth_mode == "off":
         return RedirectResponse(next, status_code=302)
     try:
