@@ -41,12 +41,53 @@ AUTH_MODE=mock SECRET_KEY=dev DATA_DIR=./data .venv/bin/uvicorn app.main:app --p
 .venv/bin/python tests/test_app.py   # 70+ in-process e2e checks (no server needed)
 ```
 
-## Production deploy (docker compose)
+## Production deploy
+
+### Option A — prebuilt image from GHCR (recommended)
+
+Every push to `main` is built and published by GitHub Actions to:
+
+```
+ghcr.io/<owner>/ai-artifacts:latest
+```
+
+One-time login on your server (the image package defaults to private;
+generate a classic PAT with `read:packages`, or make the package public):
+
+```bash
+echo $GHCR_PAT | docker login ghcr.io -u <your-github-user> --password-stdin
+```
+
+Then run (env from `.env.example`):
+
+```bash
+docker run -d --name ai-artifacts --restart unless-stopped \
+  -p 127.0.0.1:8090:8080 \
+  --env-file .env \
+  -v artifacts-data:/srv/ai-artifacts/data \
+  ghcr.io/<owner>/ai-artifacts:latest
+```
+
+Updating later is a two-liner:
+
+```bash
+docker pull ghcr.io/<owner>/ai-artifacts:latest
+docker stop ai-artifacts && docker rm ai-artifacts   # then re-run the docker run above
+# or, with the compose file: change `image:` to the ghcr.io line and `docker compose up -d`
+```
+
+Data lives in the `artifacts-data` volume — updates never touch it.
+
+### Option B — build locally
 
 ```bash
 cp .env.example .env      # fill in the Authentik values
 docker compose up -d --build
 ```
+
+> Note: `docker-compose.yml` requires `AUTHENTIK_ISSUER/CLIENT_ID/CLIENT_SECRET`
+> even when you only want a smoke test — for a no-SSO test run use
+> `AUTH_MODE=mock` and pass the three vars as empty (`AUTHENTIK_ISSUER= docker compose up -d`).
 
 ### Authentik setup (5 minutes)
 
