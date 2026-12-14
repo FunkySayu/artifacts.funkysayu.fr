@@ -1,7 +1,9 @@
 services:
   ai-artifacts:
+    # Pulled from GHCR (published by .github/workflows/docker-publish.yml on every
+    # push to main). `build: .` is kept only as a fallback for local development.
     build: .
-    image: ai-artifacts:latest
+    image: ghcr.io/funkysayu/ai-artifacts:latest
     container_name: ai-artifacts
     restart: unless-stopped
     ports:

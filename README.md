@@ -68,12 +68,16 @@ docker run -d --name ai-artifacts --restart unless-stopped \
   ghcr.io/funkysayu/ai-artifacts:latest
 ```
 
-Updating later is a two-liner:
+With the compose file (already points at GHCR):
 
 ```bash
-docker pull ghcr.io/funkysayu/ai-artifacts:latest
-docker stop ai-artifacts && docker rm ai-artifacts   # then re-run the docker run above
-# or, with the compose file: change `image:` to the ghcr.io line and `docker compose up -d`
+docker compose pull && docker compose up -d
+```
+
+Updating later is the same two-liner:
+
+```bash
+docker compose pull && docker compose up -d
 ```
 
 Data lives in the `artifacts-data` volume — updates never touch it.
@@ -82,7 +86,7 @@ Data lives in the `artifacts-data` volume — updates never touch it.
 
 ```bash
 cp .env.example .env      # fill in the Authentik values
-docker compose up -d --build
+docker compose up -d --build   # builds from your checkout instead of pulling GHCR
 ```
 
 > Note: `docker-compose.yml` requires `AUTHENTIK_ISSUER/CLIENT_ID/CLIENT_SECRET`
