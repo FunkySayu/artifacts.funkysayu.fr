@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
+import logging
 import re
 import secrets
 from urllib.parse import urlencode
@@ -22,10 +24,20 @@ import jwt
 from fastapi import HTTPException, Request
 from itsdangerous import BadSignature, URLSafeTimedSerializer
 
+from cryptography.fernet import Fernet
+
 from .config import Settings, settings
 from .store import Store, User
 
+log = logging.getLogger("ai-artifacts.auth")
+
 SESSION_COOKIE = "ai_artifacts_session"
+# Retained OAuth tokens for the signed-in session. Stored ENCRYPTED (Fernet,
+# derived from the session secret) because the access token is a bearer
+# credential and the cookie is HttpOnly but readable by any XSS. Kept only so
+# logout can revoke the tokens at the IdP (RFC 7009) and end the IdP session;
+# nothing else in the app ever reads them.
+TOKENS_COOKIE = "ai_artifacts_tokens"
 
 _USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,62}$")
 
@@ -54,6 +66,8 @@ class Auth:
         self.settings = settings
         self._serializer = URLSafeTimedSerializer(settings.resolved_session_secret(), salt="session")
         self._state_serializer = URLSafeTimedSerializer(settings.resolved_session_secret(), salt="oauth-state")
+        secret = settings.resolved_session_secret()
+        self._fernet = Fernet(base64.urlsafe_b64encode(secret[:32].rjust(32, b"\0")))
         self._jwk_clients: dict[str, jwt.PyJWKClient] = {}
         self._identity = None  # lazily-built IdentityResolver (avoids an import cycle)
 
@@ -81,6 +95,109 @@ class Auth:
         except (BadSignature, ValueError):
             return None
         return self.store.get_user(data.get("uid", -1))
+
+    # ---------------- retained OAuth tokens (logout revocation) ----------------
+    def store_tokens_cookie(self, response, tokens: dict) -> None:
+        """Persist the token response (encrypted) alongside the session cookie.
+
+        Only access/refresh tokens are kept — the id_token was already verified
+        and is not needed. Best-effort: a failure here never breaks login; it
+        only means logout cannot revoke server-side.
+        """
+        keep = {k: tokens[k] for k in ("access_token", "refresh_token", "token_type", "expires_in")
+                if tokens.get(k)}
+        if not keep:
+            return
+        try:
+            blob = self._fernet.encrypt(json.dumps(keep).encode())
+        except Exception:  # noqa: BLE001
+            log.exception("could not encrypt token cookie")
+            return
+        response.set_cookie(
+            TOKENS_COOKIE, blob.decode("ascii"),
+            max_age=self.settings.session_hours * 3600,
+            httponly=True,
+            samesite="lax",
+            secure=self.settings.base_url.startswith("https://"),
+            path="/",
+        )
+
+    def clear_tokens_cookie(self, response) -> None:
+        response.delete_cookie(TOKENS_COOKIE, path="/")
+
+    def retained_tokens(self, request: Request) -> dict:
+        """Decrypt the retained token cookie; {} when absent/tampered/expired."""
+        blob = request.cookies.get(TOKENS_COOKIE)
+        if not blob:
+            return {}
+        try:
+            data = json.loads(self._fernet.decrypt(blob.encode("ascii")))
+            return data if isinstance(data, dict) else {}
+        except Exception:  # noqa: BLE001  (InvalidToken, bad JSON, ...)
+            return {}
+
+    # ---------------- logout: revoke at the IdP + end the IdP session ----------------
+    async def revoke_tokens(self, tokens: dict) -> list[str]:
+        """RFC 7009 token revocation against the IdP's revocation endpoint.
+
+        Revokes every retained token (access + refresh) with client-secret
+        basic auth. Returns the list of revoked token types; logs and returns
+        [] on any failure (revocation is best-effort — a revoked/unknown token
+        must not trap the user in a logged-in state).
+        """
+        revoked: list[str] = []
+        if not tokens:
+            return revoked
+        try:
+            doc = await self.discovery()
+        except DiscoveryError as exc:
+            log.warning("logout: cannot revoke tokens (%s)", exc)
+            return revoked
+        endpoint = doc.get("revocation_endpoint")
+        if not endpoint:
+            log.info("logout: IdP advertises no revocation_endpoint; skipping token revocation")
+            return revoked
+        auth = (self.settings.authentik_client_id, self.settings.authentik_client_secret)
+        async with httpx.AsyncClient(timeout=10) as client:
+            for key in ("refresh_token", "access_token"):
+                token = tokens.get(key)
+                if not token:
+                    continue
+                try:
+                    r = await client.post(endpoint, data={"token": token, "token_type_hint": key}, auth=auth)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("logout: revoking %s failed: %s", key, exc)
+                    continue
+                # RFC 7009: the server responds 200 even for invalid tokens.
+                if r.status_code < 300:
+                    revoked.append(key)
+                else:
+                    log.warning("logout: revoking %s returned HTTP %s", key, r.status_code)
+        return revoked
+
+    async def build_logout_redirect(self, request: Request) -> str | None:
+        """RP-initiated logout URL (IdP end_session_endpoint), or None when the
+        IdP does not advertise one (or discovery fails).
+
+        post_logout_redirect_uri is only sent when POST_LOGOUT_REDIRECT is
+        configured AND the IdP's provider allows that URI (Authentik rejects
+        unregistered post-logout URIs with an error page, so we must not send
+        one by default). Without the param the IdP shows its own post-logout
+        page, which is the safe default.
+        """
+        try:
+            doc = await self.discovery()
+        except DiscoveryError:
+            return None
+        endpoint = doc.get("end_session_endpoint")
+        if not endpoint:
+            return None
+        params: dict[str, str] = {}
+        post_logout = self.settings.post_logout_redirect
+        if post_logout:
+            params["post_logout_redirect_uri"] = post_logout
+        sep = "&" if "?" in endpoint else "?"
+        return f"{endpoint}{sep}{urlencode(params)}" if params else endpoint
 
     # ---------------- OIDC discovery ----------------
     async def discovery(self) -> dict:
@@ -143,7 +260,10 @@ class Auth:
         except (BadSignature, ValueError):
             raise DiscoveryError("invalid or expired OAuth2 state") from None
 
-    async def exchange_code(self, request: Request, code: str, verifier: str, nonce: str) -> dict:
+    async def exchange_code(self, request: Request, code: str, verifier: str, nonce: str) -> tuple[dict, dict]:
+        """Exchange the authorization code. Returns (claims, token_response):
+        the verified ID-token claims plus the raw token response (kept so the
+        caller can retain the access/refresh tokens for logout revocation)."""
         doc = await self.discovery()
         data = {
             "grant_type": "authorization_code",
@@ -162,7 +282,8 @@ class Auth:
         id_token = tokens.get("id_token")
         if not id_token:
             raise DiscoveryError("Token response contained no id_token")
-        return await self.verify_id_token(doc, id_token, nonce)
+        claims = await self.verify_id_token(doc, id_token, nonce)
+        return claims, tokens
 
     def _jwk_client_for(self, jwks_uri: str) -> jwt.PyJWKClient:
         client = self._jwk_clients.get(jwks_uri)

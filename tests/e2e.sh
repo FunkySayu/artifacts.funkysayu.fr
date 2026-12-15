@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# End-to-end test against a mock-auth instance on 127.0.0.1:8090.
+# End-to-end test against a mock-auth instance ($B, default 127.0.0.1:8090;
+# tests/run.sh passes B=http://127.0.0.1:$PORT).
 # The push surface is MCP only (/mcp, Streamable HTTP); bearer tokens cannot be
 # minted without a real IdP, so this suite covers the browser gallery + the
 # MCP auth gating (401/406/400). Tool-level coverage lives in
 # tests/test_app.py (in-process, stubbed bearer auth).
 set -u
-B=http://127.0.0.1:8090
+B=${B:-http://127.0.0.1:8090}
 J=/tmp/aiart-cookies.txt
 PASS=0; FAIL=0
 check() { # name expected actual
@@ -17,16 +18,19 @@ echo "== unauthenticated browser is redirected to /login =="
 R=$(curl -s -o /dev/null -w "%{http_code} %{redirect_url}" $B/)
 check "redirect to login" "302" "$R"; check "login target" "/login" "$R"
 
-echo "== old push surfaces are gone =="
-R=$(curl -s -o /dev/null -w "%{http_code}" $B/api/artifacts)
-check "api list 404" "404" "$R"
-R=$(curl -s -o /dev/null -w "%{http_code}" $B/tokens)
-check "tokens page 404" "404" "$R"
-
 echo "== mock login =="
 curl -s -c $J -o /dev/null "$B/mock/login?username=alice"
 R=$(curl -s -b $J -o /dev/null -w "%{http_code}" $B/)
 check "index ok" "200" "$R"
+
+echo "== old push surfaces are gone =="
+# Checked with a session: anonymous requests are login-gated (302) by the
+# middleware before routing, so only a signed-in request proves the routes
+# themselves are gone (404).
+R=$(curl -s -b $J -o /dev/null -w "%{http_code}" $B/api/artifacts)
+check "api list 404" "404" "$R"
+R=$(curl -s -b $J -o /dev/null -w "%{http_code}" $B/tokens)
+check "tokens page 404" "404" "$R"
 
 echo "== MCP endpoint requires a bearer token =="
 R=$(curl -s -o /dev/null -w "%{http_code}" -X POST $B/mcp \

@@ -17,11 +17,18 @@ Usage::
     async def view_short(request: Request, slug: str): ...
 
 The decorator resolves the artifact from the request's path params (the
-``resolve`` name, defaulting to ``uid``), checks the permission against the
-session user, and stashes the artifact on ``request.state.meta`` so the
-handler does not re-resolve it. The short-name catch-all uses
-``resolve="slug"`` and renders the identical view as ``/a/{uid}`` — no
-redirect involved.
+``resolve`` name, defaulting to ``uid``) FIRST, then checks the permission:
+
+* ``Permission.VIEW`` — a **public** artifact is world-readable: anonymous
+  visitors are admitted without any identity resolution (``request.state.user``
+  is ``None``). A private artifact requires an authenticated, allowed user;
+  anonymous callers get a 401 (the exception handler turns that into the
+  /login redirect, so they return to the artifact after signing in).
+* ``Permission.OWNER`` — identity is always required.
+
+The resolved artifact is stashed on ``request.state.meta`` so the handler does
+not re-resolve it. The short-name catch-all uses ``resolve="slug"`` and
+renders the identical view as ``/a/{uid}`` — no redirect involved.
 
 Note on decorator order: ``@app.get(...)`` must be ABOVE ``@permission(...)``,
 so the route registers the permission-wrapped callable.
@@ -60,23 +67,45 @@ def permission(perm: Permission, resolve: str = "uid",
     """
 
     def decorator(fn: Callable[..., Awaitable]):
-        async def auth_dep(request: Request) -> User:
-            """Resolve + check the caller and artifact; the resolved artifact is
-            stashed on request.state.meta for the handler."""
+        async def auth_dep(request: Request) -> User | None:
+            """Resolve the artifact, then check the caller against it.
+
+            Order matters: the artifact's visibility is inspected BEFORE any
+            identity is resolved, so a public artifact is servable to anonymous
+            visitors and the access-control middleware's login gate does not
+            hide it. The resolved artifact is stashed on request.state.meta.
+            """
             app = request.app
             store: Store = app.state.store
             resolver: IdentityResolver = app.state.identity
-
-            identity = await _resolve_identity(request, resolver, surface)
-            if identity is None:
-                raise HTTPException(status_code=401, detail="Not authenticated")
-            user = identity.user
 
             ident = (request.path_params.get(resolve) or "").strip()
             try:
                 meta = art.resolve(store, ident)
             except art.ArtifactError:
                 raise HTTPException(status_code=404, detail="Artifact not found")
+
+            # Public artifacts are world-readable: no identity needed.
+            if perm is Permission.VIEW and meta.visibility == "public":
+                identity = _peek_identity(request, resolver, surface)
+                request.state.meta = meta
+                request.state.identity = identity
+                request.state.user = identity.user if identity else None
+                return request.state.user
+
+            identity = await _resolve_identity(request, resolver, surface)
+            if identity is None:
+                raise HTTPException(status_code=401, detail="Not authenticated")
+            user = identity.user
+
+            # The access_control middleware publishes request.state.user for
+            # wrong-group sessions on artifact-view paths (so ownership can be
+            # attributed), but it does NOT enforce the allow-list there. The
+            # decorator owns that check for everything non-public: a caller
+            # outside the allowed groups may only ever see public artifacts.
+            if not identity.is_allowed:
+                raise HTTPException(status_code=403,
+                                    detail="Your account is not a member of an allowed group.")
 
             if perm is Permission.VIEW and not art.can_view(meta, user):
                 raise HTTPException(status_code=403, detail="This artifact is private.")
@@ -89,7 +118,7 @@ def permission(perm: Permission, resolve: str = "uid",
             request.state.user = user
             return user
 
-        async def endpoint(request: Request, user: User = Depends(auth_dep)):
+        async def endpoint(request: Request, user: User | None = Depends(auth_dep)):
             """The function FastAPI actually registers: request + auth only.
             The handler gets the identifier back from request.path_params."""
             return await fn(request, **{resolve: request.path_params.get(resolve)})
@@ -116,3 +145,20 @@ async def _resolve_identity(request: Request, resolver: IdentityResolver, surfac
         return await resolver.resolve_mcp(request)
 
     return resolver.resolve_browser(request)
+
+
+def _peek_identity(request: Request, resolver: IdentityResolver, surface: str | None):
+    """Best-effort identity lookup for already-authorized (public) requests.
+
+    Used only to decorate the page with 'who is signed in' affordances; never
+    raises and never gates access. Returns None for anonymous visitors.
+    """
+    try:
+        user = getattr(request.state, "user", None)
+        if user is not None and surface in (None, Surface.BROWSER):
+            return Identity(user=user, groups=user.groups, surface=Surface.BROWSER, method="session")
+        if surface != Surface.MCP:
+            return resolver.resolve_browser(request)
+    except Exception:  # noqa: BLE001
+        return None
+    return None

@@ -16,6 +16,8 @@
   <form method="post" action="/logout" class="inline-form">
     <button class="btn ghost sm" type="submit">Sign out</button>
   </form>
+  {% else %}
+  <a class="btn ghost sm" href="/login?next={{ request.url.path | urlencode }}">Sign in</a>
   {% endif %}
 </header>
 {% block flash %}{% endblock %}
