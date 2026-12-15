@@ -183,14 +183,6 @@ pre.code {
 .centered-panel h1 { color: var(--text); }
 .centered-panel code { background: var(--bg-2); padding: 2px 8px; border-radius: 6px; }
 
-/* tokens page */
-table.tokens { width: 100%; border-collapse: collapse; margin-bottom: 30px; }
-table.tokens th { text-align: left; color: var(--text-dim); font-weight: 500; font-size: 13px;
-  padding: 8px 12px; border-bottom: 1px solid var(--border); }
-table.tokens td { padding: 10px 12px; border-bottom: 1px solid var(--border); font-size: 14px; }
-.usage h2 { font-size: 17px; }
-.usage pre.code { background: var(--bg-2); border: 1px solid var(--border); border-radius: var(--radius); white-space: pre; }
-
 /* modal */
 .modal { border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-2); color: var(--text); padding: 0; width: min(480px, 92vw); }
 .modal::backdrop { background: rgba(0,0,0,.55); }

@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import base64
 import json
 import logging
 import re
-import time
 from pathlib import Path
 from urllib.parse import quote_plus
 
@@ -15,10 +13,10 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Upload
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from pydantic import BaseModel
 
 from .auth import Auth, DiscoveryError, current_user_or_none
 from .config import RESERVED_SLUGS, settings
+from .mcp import install_mcp
 from .sanitize import sanitize_html
 from .store import Store, User, valid_short_name
 from .validation import INLINE_MIME_TYPES, ValidationError, detect_and_validate
@@ -48,7 +46,9 @@ async def healthz():
 
 # ---------------------------------------------------------------- access control
 
-PUBLIC_PREFIXES = ("/login", "/callback", "/mock/", "/static/", "/healthz", "/favicon")
+# /mcp is public in the sense that the browser session middleware does not
+# guard it — it carries its own per-request OAuth bearer auth (see app/mcp.py).
+PUBLIC_PREFIXES = ("/login", "/callback", "/mock/", "/static/", "/healthz", "/favicon", "/mcp")
 
 
 @app.middleware("http")
@@ -74,17 +74,11 @@ async def access_control(request: Request, call_next):
 
     user = current_user_or_none(request)
     if user is None:
-        if path.startswith("/api/"):
-            return JSONResponse({"ok": False, "error": "Not authenticated. Send 'Authorization: Bearer <api token>'."},
-                                status_code=401)
         next_url = path + (f"?{request.url.query}" if request.url.query else "")
         return RedirectResponse(f"/login?next={next_url}", status_code=302)
 
     groups = user.groups
     if not auth.is_allowed(groups):
-        if path.startswith("/api/"):
-            return JSONResponse({"ok": False, "error": f"Forbidden: you must be a member of "
-                                                       f"'{'/'.join(settings.allowed_groups)}'."}, status_code=403)
         return templates.TemplateResponse(request, "forbidden.html",
                                           {"user": user, "groups": groups,
                                            "allowed": settings.allowed_groups}, status_code=403)
@@ -382,30 +376,6 @@ def _create_artifact(*, user: User, content: bytes, filename: str | None, mime: 
     return meta
 
 
-# ---------------------------------------------------------------- browser: tokens page
-
-@app.get("/tokens", response_class=HTMLResponse)
-async def tokens_page(request: Request, user: User = Depends(user_required),
-                      new_token: str = ""):
-    tokens = store.list_api_tokens(user.id)
-    return templates.TemplateResponse(request, "tokens.html",
-                                      {"user": user, "tokens": tokens, "new_token": new_token,
-                                       "api_base": _abs_url(request, "/api")})
-
-
-@app.post("/tokens/create")
-async def tokens_create(request: Request, name: str = Form("agent"),
-                        user: User = Depends(user_required)):
-    token_id, plaintext = store.create_api_token(user.id, name[:60] or "agent")
-    return RedirectResponse(f"/tokens?new_token={quote_plus(plaintext)}", status_code=302)
-
-
-@app.post("/tokens/revoke")
-async def tokens_revoke(token_id: int = Form(...), user: User = Depends(user_required)):
-    store.revoke_api_token(token_id, user.id)
-    return RedirectResponse("/tokens", status_code=302)
-
-
 @app.post("/a/{uid}/delete")
 async def ui_delete(uid: str, request: Request, user: User = Depends(user_required)):
     meta = _resolve_or_404(uid)
@@ -413,174 +383,6 @@ async def ui_delete(uid: str, request: Request, user: User = Depends(user_requir
         raise HTTPException(status_code=403, detail="Only the owner can delete an artifact.")
     store.delete_artifact(meta.id)
     return RedirectResponse("/", status_code=302)
-
-
-# ---------------------------------------------------------------- API (agent-facing)
-
-class ArtifactJSON(BaseModel):
-    content: str | None = None
-    content_base64: str | None = None
-    filename: str | None = None
-    mime_type: str | None = None
-    title: str | None = None
-    description: str | None = None
-    short_name: str | None = None
-    tags: list[str] | str | None = None
-    visibility: str = "public"
-
-
-@app.get("/api/artifacts")
-async def api_list(request: Request, scope: str = "mine", q: str = "",
-                   user: User = Depends(user_required)):
-    arts = store.list_artifacts(owner_id=None if scope == "all" else user.id,
-                                 viewer_id=user.id, query=q)
-    return {"ok": True, "artifacts": [_artifact_payload(a, request) for a in arts]}
-
-
-@app.get("/api/whoami")
-async def api_whoami(user: User = Depends(user_required)):
-    return {"ok": True, "username": user.username, "display_name": user.display_name,
-            "groups": user.groups, "allowed_groups": settings.allowed_groups}
-
-
-@app.post("/api/artifacts")
-async def api_create(request: Request, user: User = Depends(user_required)):
-    warnings: list[str] = []
-    content_type = (request.headers.get("content-type") or "").lower()
-
-    if content_type.startswith("multipart/form-data"):
-        form = await request.form()
-        upload = form.get("file")
-        if upload is None or not hasattr(upload, "read"):
-            return _api_error(400, "multipart upload requires a 'file' field")
-        content = await upload.read()
-        filename = upload.filename
-        declared = (upload.content_type or "") or str(form.get("mime_type") or "")
-        title = str(form.get("title") or filename or "Untitled artifact")
-        description = str(form.get("description") or "")
-        short_name = str(form.get("short_name") or "")
-        tags = form.get("tags")
-        visibility = str(form.get("visibility") or "public")
-    elif content_type.startswith("application/json"):
-        try:
-            body = ArtifactJSON(**(await request.json()))
-        except Exception as exc:  # noqa: BLE001
-            return _api_error(400, f"Invalid JSON body: {exc}")
-        if body.content is not None and body.content_base64 is not None:
-            return _api_error(400, "Provide only one of content / content_base64")
-        if body.content is not None:
-            content = body.content.encode("utf-8")
-        elif body.content_base64 is not None:
-            try:
-                content = base64.b64decode(body.content_base64, validate=True)
-            except Exception as exc:  # noqa: BLE001
-                return _api_error(400, f"Invalid base64 content: {exc}")
-        else:
-            return _api_error(400, "Missing 'content' (or 'content_base64' for binary) field")
-        filename = body.filename
-        declared = body.mime_type or ""
-        title = body.title or filename or "Untitled artifact"
-        description = body.description or ""
-        short_name = body.short_name or ""
-        tags = body.tags
-        visibility = body.visibility
-    else:
-        # Raw body push: POST content with a Content-Type header.
-        content = await request.body()
-        filename = request.query_params.get("filename")
-        declared = request.headers.get("content-type") or ""
-        title = request.query_params.get("title") or filename or "Untitled artifact"
-        description = request.query_params.get("description") or ""
-        short_name = request.query_params.get("short_name") or ""
-        tags = request.query_params.get("tags")
-        visibility = request.query_params.get("visibility") or "public"
-
-    if len(content) > settings.max_upload_bytes:
-        return _api_error(413, f"Artifact exceeds the {settings.max_upload_mb} MB limit")
-
-    try:
-        mime, warning = detect_and_validate(content, filename, declared or None)
-        if warning:
-            warnings.append(warning)
-        meta = _create_artifact(user=user, content=content, filename=filename, mime=mime,
-                                title=title, short_name=short_name, tags=tags,
-                                description=description, visibility=visibility)
-    except ValidationError as exc:
-        return _api_error(422, exc.message)
-    except ValueError as exc:
-        return _api_error(400, str(exc))
-
-    log.info("api upload: %s (%s) by %s", meta.title, meta.uid, user.username)
-    payload = _artifact_payload(meta, request)
-    return JSONResponse({"ok": True, "warnings": warnings, "artifact": payload}, status_code=201)
-
-
-@app.get("/api/artifacts/{ident}")
-async def api_get(ident: str, request: Request, user: User = Depends(user_required)):
-    meta = _resolve_or_404(ident)
-    if not _can_view(meta, user):
-        return _api_error(403, "This artifact is private.")
-    return {"ok": True, "artifact": _artifact_payload(meta, request)}
-
-
-@app.get("/api/artifacts/{ident}/content")
-async def api_content(ident: str, user: User = Depends(user_required)):
-    meta = _resolve_or_404(ident)
-    if not _can_view(meta, user):
-        return _api_error(403, "This artifact is private.")
-    path = store.blob_abs_path(meta)
-    if not path.exists():
-        return _api_error(410, "Blob missing from storage.")
-    return Response(content=path.read_bytes(), media_type=meta.mime_type)
-
-
-@app.delete("/api/artifacts/{ident}")
-async def api_delete(ident: str, user: User = Depends(user_required)):
-    meta = _resolve_or_404(ident)
-    if meta.owner_id != user.id:
-        return _api_error(403, "Only the owner can delete an artifact.")
-    store.delete_artifact(meta.id)
-    return {"ok": True, "deleted": meta.uid}
-
-
-@app.post("/api/artifacts/{ident}/update")
-async def api_update(ident: str, request: Request, user: User = Depends(user_required)):
-    meta = _resolve_or_404(ident)
-    if meta.owner_id != user.id:
-        return _api_error(403, "Only the owner can update an artifact.")
-    body = await request.json()
-    kwargs: dict = {}
-    if "title" in body:
-        kwargs["title"] = str(body["title"])[:200]
-    if "description" in body:
-        kwargs["description"] = str(body["description"])[:2000]
-    if "tags" in body:
-        kwargs["tags"] = _parse_tags(body["tags"])
-    if "visibility" in body and str(body["visibility"]) in ("public", "private"):
-        kwargs["visibility"] = str(body["visibility"])
-    if "short_name" in body:
-        sn = str(body["short_name"] or "").strip().lower()
-        if sn == "":
-            kwargs["short_name"] = None
-        else:
-            if not valid_short_name(sn) or sn in RESERVED_SLUGS:
-                return _api_error(400, "Invalid short_name")
-            other = store.get_artifact_by_short_name(sn)
-            if other and other.id != meta.id:
-                return _api_error(409, f"short_name '{sn}' is already taken")
-            kwargs["short_name"] = sn
-    updated = store.update_artifact(meta.id, **kwargs)
-    return {"ok": True, "artifact": _artifact_payload(updated, request)}
-
-
-@app.get("/api/check-short")
-async def api_check_short(name: str, user: User = Depends(user_required)):
-    name = name.strip().lower()
-    if not valid_short_name(name):
-        return {"ok": True, "available": False, "reason": "at least 3 chars, lowercase letters/digits/-/_"}
-    if name in RESERVED_SLUGS:
-        return {"ok": True, "available": False, "reason": "reserved"}
-    return {"ok": True, "available": not store.short_name_exists(name)}
 
 
 # ---------------------------------------------------------------- short-name route
@@ -599,22 +401,24 @@ async def view_short(request: Request, slug: str, user: User = Depends(user_requ
     return await _render_view(request, meta, user)
 
 
-def _api_error(status: int, message: str) -> JSONResponse:
-    return JSONResponse({"ok": False, "error": message}, status_code=status)
-
-
 # ---------------------------------------------------------------- error handlers
 
 @app.exception_handler(HTTPException)
 async def http_exception_handler(request: Request, exc: HTTPException):
-    if request.url.path.startswith("/api/"):
-        return JSONResponse({"ok": False, "error": exc.detail}, status_code=exc.status_code)
     if exc.status_code == 401:
         return RedirectResponse("/login", status_code=302)
     return templates.TemplateResponse(request, "error.html",
                                       {"user": getattr(request.state, "user", None),
                                        "title": f"Error {exc.status_code}", "message": exc.detail},
                                       status_code=exc.status_code)
+
+
+# ---------------------------------------------------------------- MCP mount
+
+# The MCP endpoint (/mcp, Streamable HTTP, per-user OAuth bearer auth) is the
+# only push surface; it also starts the MCP session manager's task group via
+# the app lifespan.
+install_mcp(app, store, auth)
 
 
 # ---------------------------------------------------------------- startup banner

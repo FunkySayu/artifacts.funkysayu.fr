@@ -1,4 +1,16 @@
-"""Authentication: Authentik OIDC (authorization code + PKCE), mock mode, and API tokens."""
+"""Authentication: Authentik OIDC (browser sessions) + per-request bearer validation for MCP.
+
+Two credential paths remain:
+
+* Browser sign-in via Authentik (authorization code + PKCE, signed session
+  cookie) — unchanged.
+* Bearer access tokens forwarded by Open WebUI on every MCP tool call. These
+  are validated against the IdP (userinfo endpoint, falling back to ID-token
+  style JWT verification) and mapped to the same user identity the web UI uses.
+
+The old manual push mechanisms (per-user API keys and the shared HMAC header
+mode) were removed in favour of MCP with per-user OAuth 2.1 sign-in.
+"""
 
 from __future__ import annotations
 
@@ -6,7 +18,6 @@ import base64
 import hashlib
 import re
 import secrets
-import time
 from urllib.parse import urlencode
 
 import httpx
@@ -34,6 +45,10 @@ def normalize_username(raw: str) -> str:
 
 class DiscoveryError(Exception):
     """Raised for any OIDC configuration / protocol failure."""
+
+
+class AuthError(Exception):
+    """Raised when a bearer token cannot be turned into an authorized user."""
 
 
 class Auth:
@@ -69,7 +84,7 @@ class Auth:
             return None
         return self.store.get_user(data.get("uid", -1))
 
-    # ---------------- OIDC ----------------
+    # ---------------- OIDC discovery ----------------
     async def discovery(self) -> dict:
         url = self.settings.discovery_url
         try:
@@ -180,7 +195,119 @@ class Auth:
             raise DiscoveryError("ID token nonce mismatch")
         return claims
 
-    # ---------------- claims -> user ----------------
+    # ---------------- bearer tokens for MCP tool calls ----------------
+    async def user_for_bearer_token(self, token: str) -> tuple[User, list[str]]:
+        """Validate a forwarded OAuth access token and map it to a user.
+
+        Strategy: try the IdP userinfo endpoint first (works regardless of the
+        token type Authentik issued to the OAuth client); fall back to JWT
+        verification against the discovery JWKS when userinfo is unavailable
+        or the token is not an access token that userinfo accepts.
+
+        Raises AuthError for anything that is not a valid, authorized identity.
+        """
+        token = (token or "").strip()
+        if not token:
+            raise AuthError("Missing bearer token")
+
+        claims: dict | None = None
+        errors: list[str] = []
+
+        # 1) userinfo endpoint (preferred: covers opaque tokens too)
+        try:
+            doc = await self.discovery()
+        except DiscoveryError as exc:
+            doc = {}
+            errors.append(str(exc))
+
+        userinfo_url = self.settings.userinfo_url or doc.get("userinfo_endpoint")
+        if userinfo_url:
+            try:
+                async with httpx.AsyncClient(timeout=10) as client:
+                    r = await client.get(userinfo_url, headers={"Authorization": f"Bearer {token}"})
+                if r.status_code == 200:
+                    claims = r.json()
+                else:
+                    errors.append(f"userinfo returned HTTP {r.status_code}")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"userinfo request failed: {exc}")
+
+        # 2) fallback: verify as a JWT against the IdP's JWKS
+        if claims is None:
+            if not doc.get("jwks_uri"):
+                raise AuthError("Cannot validate bearer token: " + "; ".join(errors) if errors
+                                else "bearer token validation is not configured")
+            try:
+                signing_key = self._jwk_client_for(doc["jwks_uri"]).get_signing_key_from_jwt(token)
+                claims = jwt.decode(
+                    token,
+                    signing_key.key,
+                    algorithms=["RS256", "RS384", "RS512", "ES256", "ES512", "HS256"],
+                    audience=self.settings.authentik_client_id,
+                    options={"require": ["exp", "iat"]},
+                    verify_aud=self._aud_claim_present(token),
+                )
+            except jwt.PyJWTError as exc:
+                raise AuthError(f"Bearer token validation failed: {exc}") from exc
+            except Exception as exc:  # noqa: BLE001
+                raise AuthError(f"Bearer token validation failed: {exc}") from exc
+
+        return self._user_from_verified_claims(claims)
+
+    @staticmethod
+    def _aud_claim_present(token: str) -> bool:
+        """Only enforce audience when the token actually carries an aud claim."""
+        try:
+            payload = token.split(".")[1]
+            payload += "=" * (-len(payload) % 4)
+            import json as _json
+            return "aud" in _json.loads(base64.urlsafe_b64decode(payload))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _user_from_verified_claims(self, claims: dict) -> tuple[User, list[str]]:
+        """Map verified claims to a user. First-seen users are NOT auto-created.
+
+        The caller must be an existing identity (the user has signed in to the
+        gallery at least once, or is covered by an admin grant); unknown users
+        are rejected, never created implicitly.
+        """
+        groups = extract_groups(claims, self.settings.group_claim_paths)
+        external_id = claims.get("sub") or claims.get("uid") or claims.get("preferred_username")
+        if not external_id:
+            raise AuthError("Token has no 'sub' claim; cannot identify the user")
+        username = normalize_username(
+            claims.get("preferred_username") or claims.get("upn") or claims.get("email") or str(external_id)
+        )
+        ext = f"authentik:{external_id}"
+
+        user = self.store.get_user_by_external_id(ext)
+        if user is None:
+            user = self.store.get_user_by_username(username)
+        if user is None:
+            raise AuthError(
+                f"Unknown user '{username}'. Sign in to the artifacts gallery once via the browser "
+                "so the account exists, then retry."
+            )
+        if user.external_id != ext:
+            # Username collision with a different Authentik subject: trust the sub.
+            raise AuthError(
+                f"Username '{username}' belongs to a different identity; refusing MCP access."
+            )
+        # Refresh profile info from the IdP.
+        email = claims.get("email") or user.email
+        name = claims.get("name") or claims.get("given_name") or user.display_name
+        if groups:
+            self.store.update_user_profile(user.id, email=email, display_name=name, groups=groups)
+            user = self.store.get_user(user.id) or user
+            groups = user.groups
+        if not self.is_allowed(groups):
+            raise AuthError(
+                f"Forbidden: you must be a member of '{'/'.join(self.settings.allowed_groups)}'."
+            )
+        return user, groups
+
+    # ---------------- claims -> user (browser login) ----------------
     def user_from_claims(self, claims: dict) -> tuple[User, list[str]]:
         groups = extract_groups(claims, self.settings.group_claim_paths)
         external_id = claims.get("sub") or claims.get("uid") or claims.get("preferred_username")
@@ -192,14 +319,7 @@ class Auth:
         name = claims.get("name") or claims.get("given_name")
         email = claims.get("email")
         ext = f"authentik:{external_id}"
-        # If this username first appeared via an Open WebUI signed header, adopt
-        # that row so artifacts pushed earlier stay visible after real login.
-        existing = self.store.get_user_by_username(username)
-        if existing is not None and existing.external_id.startswith("owui:"):
-            self.store.adopt_user(existing.id, ext, email, name, groups)
-            user = self.store.get_user(existing.id)
-        else:
-            user = self.store.upsert_user(ext, username, email, name, groups)
+        user = self.store.upsert_user(ext, username, email, name, groups)
         return user, groups
 
     def is_allowed(self, groups: list[str]) -> bool:
@@ -249,56 +369,9 @@ def get_store(request: Request) -> Store:
 
 
 def current_user_or_none(request: Request) -> User | None:
-    """Session cookie (browser), Bearer API token (agent), or signed Open WebUI header."""
+    """Session cookie (browser) only — agents use the MCP route now."""
     auth: Auth = get_auth(request)
-    user = auth.session_user(request)
-    if user is not None:
-        return user
-    header = request.headers.get("authorization", "")
-    if header.lower().startswith("bearer "):
-        user = auth.store.authenticate_token(header[7:].strip())
-        if user is not None:
-            return user
-    return owui_header_user(request, auth) or None
-
-
-def owui_header_user(request: Request, auth: "Auth") -> User | None:
-    """Authenticate from an HMAC-signed header injected by Open WebUI middleware.
-
-    The caller (e.g. an Open WebUI custom function / reverse proxy) must send:
-      X-Owui-User: <username>
-      X-Owui-Timestamp: <unix seconds>
-      X-Owui-Signature: hex(hmac_sha256(secret, "<username>\\n<timestamp>"))
-    """
-    import hashlib
-    import hmac
-    import time
-
-    s = auth.settings
-    if not s.owui_hmac_secret:
-        return None
-    username = request.headers.get(s.owui_user_header, "").strip()
-    timestamp = request.headers.get(s.owui_timestamp_header, "").strip()
-    signature = request.headers.get(s.owui_signature_header, "").strip()
-    if not (username and timestamp and signature):
-        return None
-    try:
-        ts = int(timestamp)
-    except ValueError:
-        return None
-    if abs(time.time() - ts) > s.owui_max_skew_seconds:
-        return None
-    expected = hmac.new(s.owui_hmac_secret.encode(), f"{username}\n{timestamp}".encode(),
-                        hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(expected, signature):
-        return None
-    uname = normalize_username(username)
-    existing = auth.store.get_user_by_username(uname)
-    if existing is not None and existing.external_id.startswith("authentik:"):
-        # A real Authentik identity exists for this username: honour it.
-        return existing
-    groups = list(s.owui_groups)
-    return auth.store.upsert_user(f"owui:{uname}", uname, f"{uname}@openwebui.local", uname, groups)
+    return auth.session_user(request)
 
 
 def require_browser_user(request: Request) -> User:

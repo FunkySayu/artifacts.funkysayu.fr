@@ -23,9 +23,9 @@ services:
       AUTH_MODE: ${AUTH_MODE:-authentik}
       MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-25}
       SESSION_HOURS: ${SESSION_HOURS:-12}
-      # ---- optional: signed-header auth from Open WebUI ----
-      OPENWEBUI_HMAC_SECRET: ${OPENWEBUI_HMAC_SECRET:-}
-      OPENWEBUI_GROUPS: ${OPENWEBUI_GROUPS:-ai-lab}
+      # ---- optional: MCP ----
+      # MCP_RESOURCE_URL: ${MCP_RESOURCE_URL:-}   # OAuth resource identifier for /mcp (defaults to BASE_URL)
+      # MCP_APP_MAX_KB: ${MCP_APP_MAX_KB:-5120}    # inline MCP App HTML cap (Open WebUI limit is 5 MB)
     volumes:
       - artifacts-data:/srv/ai-artifacts/data
 

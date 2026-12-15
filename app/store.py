@@ -24,16 +24,6 @@ CREATE TABLE IF NOT EXISTS users (
     last_login_at     REAL
 );
 
-CREATE TABLE IF NOT EXISTS api_tokens (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    name          TEXT NOT NULL DEFAULT 'default',
-    token_hash    TEXT UNIQUE NOT NULL,
-    token_prefix  TEXT NOT NULL,
-    created_at    REAL NOT NULL,
-    last_used_at  REAL
-);
-
 CREATE TABLE IF NOT EXISTS artifacts (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     uid           TEXT UNIQUE NOT NULL,
@@ -159,15 +149,30 @@ class Store:
         conn.commit()
         return User(row["id"], external_id, username, email, display_name, sorted(set(groups)))
 
-    def adopt_user(self, user_id: int, external_id: str, email: str | None,
-                   display_name: str | None, groups: list[str]) -> None:
-        """Upgrade a header-created (owui:) account into a full Authentik identity."""
-        self._conn().execute(
-            "UPDATE users SET external_id=?, email=COALESCE(?, email), display_name=COALESCE(?, display_name),"
-            " groups=? WHERE id=?",
-            (external_id, email, display_name, json.dumps(sorted(set(groups))), user_id),
-        )
-        self._conn().commit()
+    def get_user_by_external_id(self, external_id: str) -> User | None:
+        row = self._conn().execute("SELECT * FROM users WHERE external_id = ?", (external_id,)).fetchone()
+        if row is None:
+            return None
+        return User(row["id"], row["external_id"], row["username"], row["email"],
+                    row["display_name"], json.loads(row["groups"]))
+
+    def update_user_profile(self, user_id: int, *, email: str | None = None,
+                            display_name: str | None = None,
+                            groups: list[str] | None = None) -> None:
+        """Refresh profile fields of an existing user (used after IdP token validation)."""
+        sets, params = [], []
+        if email is not None:
+            sets.append("email = ?"); params.append(email)
+        if display_name is not None:
+            sets.append("display_name = ?"); params.append(display_name)
+        if groups is not None:
+            sets.append("groups = ?"); params.append(json.dumps(sorted(set(g.lower() for g in groups))))
+        if not sets:
+            return
+        params.append(user_id)
+        conn = self._conn()
+        conn.execute(f"UPDATE users SET {', '.join(sets)} WHERE id = ?", params)
+        conn.commit()
 
     def get_user_by_username(self, username: str) -> User | None:
         row = self._conn().execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
@@ -182,42 +187,6 @@ class Store:
             return None
         return User(row["id"], row["external_id"], row["username"], row["email"],
                     row["display_name"], json.loads(row["groups"]))
-
-    # ---------- api tokens ----------
-    def create_api_token(self, user_id: int, name: str) -> tuple[int, str]:
-        """Returns (token_id, plaintext_token). Plaintext is only available here."""
-        token = "art_" + secrets.token_urlsafe(32)
-        digest = _hash_token(token)
-        conn = self._conn()
-        cur = conn.execute(
-            "INSERT INTO api_tokens (user_id, name, token_hash, token_prefix, created_at) VALUES (?,?,?,?,?)",
-            (user_id, name, digest, token[:12], time.time()),
-        )
-        conn.commit()
-        return cur.lastrowid, token
-
-    def list_api_tokens(self, user_id: int) -> list[sqlite3.Row]:
-        return self._conn().execute(
-            "SELECT id, name, token_prefix, created_at, last_used_at FROM api_tokens WHERE user_id = ? ORDER BY created_at DESC",
-            (user_id,),
-        ).fetchall()
-
-    def revoke_api_token(self, token_id: int, user_id: int) -> bool:
-        conn = self._conn()
-        cur = conn.execute("DELETE FROM api_tokens WHERE id = ? AND user_id = ?", (token_id, user_id))
-        conn.commit()
-        return cur.rowcount > 0
-
-    def authenticate_token(self, plaintext: str) -> User | None:
-        row = self._conn().execute(
-            "SELECT user_id FROM api_tokens WHERE token_hash = ?", (_hash_token(plaintext),)
-        ).fetchone()
-        if row is None:
-            return None
-        self._conn().execute("UPDATE api_tokens SET last_used_at = ? WHERE token_hash = ?",
-                             (time.time(), _hash_token(plaintext)))
-        self._conn().commit()
-        return self.get_user(row["user_id"])
 
     # ---------- artifacts ----------
     def store_blob(self, content: bytes, checksum: str, mime_type: str) -> str:
@@ -335,10 +304,6 @@ class Store:
         conn.execute(f"UPDATE artifacts SET {', '.join(sets)} WHERE id = ?", params)
         conn.commit()
         return self.get_artifact_by_id(artifact_id)
-
-
-def _hash_token(token: str) -> str:
-    return _sha256(token)
 
 
 def _sha256(data: bytes | str) -> str:

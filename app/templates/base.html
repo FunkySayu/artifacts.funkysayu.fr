@@ -13,7 +13,6 @@
   <div class="spacer"></div>
   {% if user %}
   <span class="who" title="{{ user.groups | join(', ') }}">{{ user.label }}</span>
-  <a class="btn ghost sm" href="/tokens" title="API tokens for agents">API keys</a>
   <form method="post" action="/logout" class="inline-form">
     <button class="btn ghost sm" type="submit">Sign out</button>
   </form>

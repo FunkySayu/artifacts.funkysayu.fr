@@ -64,23 +64,12 @@ class Settings:
         ]
     )
 
-    # --- optional: trust a signed header injected by Open WebUI (or any proxy) ---
-    # When OPENWEBUI_HMAC_SECRET is set, requests carrying
-    #   X-Owui-User: <username>
-    #   X-Owui-Timestamp: <unix seconds>
-    #   X-Owui-Signature: hex(hmac_sha256(secret, "<user>\n<timestamp>"))
-    # are accepted as that user (user is auto-created on first sight).
-    owui_hmac_secret: str = os.environ.get("OPENWEBUI_HMAC_SECRET", "")
-    owui_user_header: str = os.environ.get("OPENWEBUI_USER_HEADER", "X-Owui-User")
-    owui_timestamp_header: str = os.environ.get("OPENWEBUI_TIMESTAMP_HEADER", "X-Owui-Timestamp")
-    owui_signature_header: str = os.environ.get("OPENWEBUI_SIGNATURE_HEADER", "X-Owui-Signature")
-    # Groups granted to header-authenticated Open WebUI users (comma separated).
-    owui_groups: list[str] = field(
-        default_factory=lambda: [
-            g.strip().lower() for g in os.environ.get("OPENWEBUI_GROUPS", "ai-lab").split(",") if g.strip()
-        ]
-    )
-    owui_max_skew_seconds: int = _int("OPENWEBUI_MAX_SKEW_SECONDS", 120)
+    # --- MCP (the only push surface: per-user OAuth 2.1 against Authentik) ---
+    # Resource identifier advertised in OAuth protected-resource metadata.
+    # Defaults to BASE_URL when empty.
+    mcp_resource_url: str = os.environ.get("MCP_RESOURCE_URL", "").rstrip("/")
+    # Cap for inline MCP App rendering (Open WebUI's ui:// resource limit is 5 MB).
+    mcp_app_max_kb: int = _int("MCP_APP_MAX_KB", 5120)
 
     def resolved_session_secret(self) -> bytes:
         if self.secret_key:
@@ -95,8 +84,17 @@ class Settings:
         return f"{self.authentik_issuer}/.well-known/openid-configuration"
 
     @property
+    def userinfo_url(self) -> str:
+        """Explicit userinfo endpoint override, if set."""
+        return os.environ.get("AUTHENTIK_USERINFO_URL", "").strip()
+
+    @property
     def max_upload_bytes(self) -> int:
         return self.max_upload_mb * 1024 * 1024
+
+    @property
+    def mcp_app_max_bytes(self) -> int:
+        return self.mcp_app_max_kb * 1024
 
     def validate(self) -> list[str]:
         problems = []
@@ -116,7 +114,7 @@ settings = Settings()
 
 # URL path segments that can never be used as a short-name.
 RESERVED_SLUGS = {
-    "login", "callback", "logout", "mock", "tokens", "api", "static", "a", "s",
+    "login", "callback", "logout", "mock", "mcp", "static", "a", "s",
     "healthz", "favicon.ico", "favicon.svg", "robots.txt", "docs", "openapi.json",
     "redoc", "admin", "upload", "search", "about",
 }
