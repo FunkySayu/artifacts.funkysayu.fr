@@ -116,5 +116,5 @@ settings = Settings()
 RESERVED_SLUGS = {
     "login", "callback", "logout", "mock", "mcp", "static", "a", "s",
     "healthz", "favicon.ico", "favicon.svg", "robots.txt", "docs", "openapi.json",
-    "redoc", "admin", "upload", "search", "about",
+    "redoc", "admin", "upload", "search", "about", ".well-known",
 }

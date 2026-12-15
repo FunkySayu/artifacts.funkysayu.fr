@@ -292,6 +292,28 @@ async def main():
                   alice_user is not None and alice_user.external_id == "mock-alice",
                   str(alice_user))
 
+            # --- OAuth discovery (RFC 9728) ---
+            # MCP clients fetch the protected-resource metadata unauthenticated;
+            # it must not be redirected to the browser login.
+            r = await ac.get("/.well-known/oauth-protected-resource")
+            prm = r.json() if r.status_code == 200 else {}
+            check("PRM well-known reachable (200, no redirect)", r.status_code == 200,
+                  f"{r.status_code} {r.headers.get('location', '')}")
+            # (mock mode has no Authentik issuer, so authorization_servers is
+            # empty here; in production it lists the issuer.)
+            check("PRM advertises scopes incl. offline_access",
+                  "offline_access" in prm.get("scopes_supported", []),
+                  str(prm)[:160])
+            r = await ac.get("/.well-known/oauth-protected-resource/mcp")
+            check("PRM /mcp variant reachable", r.status_code == 200, f"{r.status_code}")
+            # 401 on /mcp must carry a resource_metadata pointer in WWW-Authenticate.
+            r = await ac.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                              headers={"Accept": "application/json, text/event-stream",
+                                       "Content-Type": "application/json"})
+            wa = r.headers.get("www-authenticate", "")
+            check("401 challenge points at PRM", r.status_code == 401 and "resource_metadata=" in wa,
+                  f"{r.status_code} {wa[:120]}")
+
             # --- transport requirements ---
             r = await mcp_post({"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
                                accept="application/json")
