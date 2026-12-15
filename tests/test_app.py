@@ -167,8 +167,11 @@ async def main():
                   str(sorted(tools)))
             for name, t in tools.items():
                 meta = t.get("_meta") or {}
+                # NB: the MCP Apps spec defines visibility as a LIST; Open
+                # WebUI's tool_visible_to() drops tools whose visibility is
+                # not a list (string "model" => tool invisible to the model).
                 check(f"{name} has _meta.ui.visibility",
-                      meta.get("ui", {}).get("visibility") == "model", str(meta))
+                      meta.get("ui", {}).get("visibility") == ["model"], str(meta))
                 check(f"{name} has outputSchema", bool(t.get("outputSchema")), str(t)[:200])
             check("get_artifact declares ui resourceUri",
                   tools["get_artifact"].get("_meta", {}).get("ui", {}).get("resourceUri") == "ui://artifact")
