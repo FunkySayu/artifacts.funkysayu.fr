@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ai-artifacts</title>
+<link rel="icon" href="/_/static/favicon.svg">
+<link rel="stylesheet" href="/_/static/app.css">
+<script type="module" src="/_/static/view.js"></script>
+</head>
+<body class="view" data-uid="{{uid}}">
+<header hidden>
+  <div class="heading">
+    <h1></h1>
+    <div id="byline" class="dim"></div>
+  </div>
+  <button class="dots" popovertarget="menu" aria-label="Menu">⋮</button>
+  <div id="menu" popover>
+    <a id="raw">Download raw</a>
+    <button id="delete" class="danger" hidden>Delete</button>
+  </div>
+  <select id="access" aria-label="Access" disabled>
+    <option value="public">Public</option>
+    <option value="private">Private</option>
+  </select>
+</header>
+<main></main>
+</body>
+</html>

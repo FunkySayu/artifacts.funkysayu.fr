@@ -6,3 +6,6 @@ data/
 *.db
 *.db-*
 blobs/
+
+test-results/
+.pytest_cache/
