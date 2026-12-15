@@ -69,9 +69,14 @@ def delete(artifact: Artifact = Depends(owned)):
 @router.get("/{uid}/raw")
 def raw(artifact: Artifact = Depends(visible), download: bool = False, render: bool = False):
     """The stored bytes; `render` turns Markdown into HTML and indents JSON."""
-    # Scripts run, but never add allow-same-origin: the sandbox's opaque origin is what protects cookies and this API.
+    # Artifacts are single-file pages: inline scripts/styles and libraries from any https CDN must load.
+    # Isolation comes from the sandbox (no allow-same-origin: opaque origin, no cookies/storage/API)
+    # and from never granting connect-src, which falls back to default-src 'none' (no fetch/exfil).
     csp = ("sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox; default-src 'none'; "
-           "script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob: https: http:")
+           "script-src 'self' https: 'unsafe-inline'; style-src 'self' https: 'unsafe-inline'; "
+           "font-src 'self' https: data: blob:; img-src 'self' https: data: blob:; "
+           "media-src 'self' https: data: blob:; frame-src 'none'; object-src 'none'; "
+           "base-uri 'none'; form-action 'none'")
     headers = {"Content-Security-Policy": csp, "X-Robots-Tag": "noindex"}
     path, mime = store.blob(artifact), artifact.mime_type
     if render and mime == "text/markdown":
