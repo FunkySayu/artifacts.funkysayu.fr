@@ -1,126 +1,97 @@
 # Open WebUI integration
 
-Two complementary ways for Open WebUI agents to push artifacts **as the current user**:
+Open WebUI is the only way in for agents: the artifacts service serves an MCP
+endpoint at `/mcp` and every tool call carries the signed-in user's own OAuth
+2.1 token, forwarded by Open WebUI. There are no API keys and no shared
+service account — identity, group checks and artifact permissions all run
+against the real user (design: `docs/design/artifacts-mcp-auth.md` in the
+workspace docs).
 
-## Option A (recommended): API key per user
+Requirements: Open WebUI **0.13.1+** (0.13.0 had an app-remount bug causing
+connection storms, fixed in 0.13.1) and a **stable `WEBUI_SECRET_KEY`** — MCP
+OAuth tokens and MCP Apps bindings are encrypted with it, so rotating it logs
+every connected user out of the artifacts connector.
 
-Simplest and most robust: each user creates a key at `https://<artifacts>/tokens`
-after Authentik login, and puts it in Open WebUI so tools/pipes can use it.
+## 1. One-time admin setup — the MCP connector
 
-- Per Open WebUI user: **Settings → Controls** — or globally in
-  **Admin Settings → External Connections** — store the token and reference it in
-  a custom tool/prompt, or export `ARTIFACTS_TOKEN` into the sandbox used for
-  code execution (docker compose of Open WebUI):
+In Open WebUI: **Admin Settings → Integrations → Add MCP Connector** (or
+Settings → Integrations for a personal connection):
 
-```yaml
-# open-webui's docker-compose
-services:
-  open-webui:
-    environment:
-      - ARTIFACTS_URL=https://artifacts.example.com
-      - ARTIFACTS_TOKEN=art_xx…               # or per-user via a vault
-```
+| Field | Value |
+|---|---|
+| Type | **MCP (Streamable HTTP)** |
+| URL | `https://artifacts.funkysayu.fr/mcp` |
+| Auth | **OAuth 2.1 (CIMD)** |
+| Connection ID | `artifacts` |
+| Access | restricted to the `ai-lab` group |
 
-Give agents the push instructions by adding `docs/agent-skill.md` to their
-context: as a **Workspace Knowledge** item, in the system prompt, or as an
-Open WebUI **Skill** (Settings → Skills / Workspace → Skills).
-
-## Option B: signed user header (no per-user keys)
-
-The artifacts service can trust a signed header so Open WebUI can say
-*"this request comes from user X"* without a key. Enable with
-`OPENWEBUI_HMAC_SECRET` on the artifacts service (pick any long random string,
-same value in both places).
-
-Accepted headers on any `/api/*` call:
+The redirect URI Open WebUI will use is:
 
 ```
-X-Owui-User: alice
-X-Owui-Timestamp: 1765700000
-X-Owui-Signature: <hex(hmac_sha256(secret, "alice\n1765700000"))>
+<WEBUI_URL>/oauth/clients/mcp:artifacts/callback
 ```
 
-- Timestamp must be within `OPENWEBUI_MAX_SKEW_SECONDS` (default 120 s).
-- First-seen users are auto-created with groups from `OPENWEBUI_GROUPS`
-  (default `ai-lab`). If a real Authentik user with the same username exists,
-  that identity is used instead (so they see their own artifacts in the web UI).
-- Only enable this on a network where Open WebUI can reach the service — and
-  set the secret, otherwise the feature is off entirely.
+`WEBUI_URL` must be the public HTTPS address Open WebUI is reachable at
+(*before* you click Register Client). Do **not** add the connector to any
+model's default tools: the first use triggers the sign-in redirect, which
+cannot happen mid-request — users must connect from their own chat first.
 
-### Ready-made Open WebUI Function
+## 2. Authentik side
 
-Create **Admin Settings → Functions → Add Function → Pipeline/Function** with the
-gist below (or run it as a tool). It signs requests with the current chat user:
+New provider (or add scopes to the existing one) for the artifacts OAuth app:
 
-```python
-"""
-title: Artifact Publisher
-description: Publish generated files to ai-artifacts as the current user
-requirements: httpx
-"""
-import base64, hashlib, hmac, time, httpx
-from pydantic import BaseModel
-from Apps import __model__  # not needed; placeholder to satisfy linters in some setups
+- Scopes: `openid`, `profile`, `email`, `groups`, **`offline_access`**
+  (offline_access gives Open WebUI a refresh token; tokens then renew
+  automatically and users sign in once).
+- Redirect URI: `<WEBUI_URL>/oauth/clients/mcp:artifacts/callback`.
+- CIMD (Client-Initiated Metadata Discovery): Open WebUI serves its client
+  metadata document from its own origin, and the authorization server must
+  accept that reference. If your Authentik version does not support CIMD, use
+  **static registration** instead: create an OAuth2 provider with that exact
+  redirect URI, put the Client ID/Secret where Open WebUI's connector expects
+  them, and keep the same scopes.
 
+The group claim must be present in the tokens (`groups` scope above). The
+service checks it against `ALLOWED_GROUP` on every call.
 
-class FrontendFunc(BaseModel):
-    pass  # not a frontend function
+## 3. Per-user sign-in
 
+The first time a user enables the artifacts tools in a chat, Open WebUI
+redirects them to Authentik. They approve, and a per-user token is stored
+against their Open WebUI account and refreshed automatically afterwards.
 
-USER = None  # replaced per-call below
+The artifacts service **rejects first-seen users** (403 "Unknown user"): a
+user must have signed in to the gallery via the browser at least once so the
+identity exists. After that, every tool call acts as that user.
 
+## 4. MCP Apps — inline artifact rendering
 
-async def publish_artifact(user: dict, content: bytes, mime: str,
-                           title: str, short_name: str = "", tags: str = ""):
-    url = "https://artifacts.example.com/api/artifacts"
-    secret = "SHARED_SECRET_SAME_AS_OPENWEBUI_HMAC_SECRET"
-    username = (user.get("username") or user.get("name") or "agent").lower()
-    ts = str(int(time.time()))
-    sig = hmac.new(secret.encode(), f"{username}\n{ts}".encode(), hashlib.sha256).hexdigest()
-    headers = {
-        "X-Owui-User": username,
-        "X-Owui-Timestamp": ts,
-        "X-Owui-Signature": sig,
-    }
-    data = {"title": title, "tags": tags, "short_name": short_name}
-    files = {"file": ("artifact", content, mime)}
-    r = await httpx.AsyncClient(timeout=30).post(url, headers=headers, data=data, files=files)
-    r.raise_for_status()
-    art = r.json()["artifact"]
-    return art["short_url"] or art["url"]
-```
+`get_artifact` on an HTML artifact declares `_meta.ui.resourceUri` pointing at
+a self-contained `ui://` resource (`text/html;profile=mcp-app`, capped at the
+5 MB Open WebUI limit; tune with `MCP_APP_MAX_KB` on the service). Open WebUI
+renders it inline in the chat in a `srcdoc` iframe with an opaque origin: no
+cookies, no browser storage, no fetch back to the gallery. The artifact is
+read-only by construction — anything it wants to do goes through an MCP tool
+call, which the user confirms.
 
-Call it from a Pipe/Model function with `__user__` (Open WebUI passes
-`{"id", "name", "email", "role", ...}`; add `user_name` if your version exposes
-it — otherwise derive from `__user__["name"]`).
+## Tools
 
-### Reverse-proxy variant
+| Tool | What it does |
+|---|---|
+| `publish_artifact` | Store a deliverable (HTML/Markdown/text/JSON/images) under the caller's identity; same validation as the web upload. |
+| `list_artifacts` | The caller's own artifacts plus everyone's public ones, optional search `query`. |
+| `get_artifact` | Metadata + content by uid or short name; HTML artifacts come back as an inline MCP App resource. |
 
-If you'd rather not touch Open WebUI code, let the proxy sign instead — e.g.
-nginx after `auth_request` against Authentik:
+Errors come back as JSON results (`{"ok": false, "error": "..."}`) — the agent
+should surface the message to the user rather than retrying blindly.
 
-```nginx
-location /artifacts-api/ {
-    auth_request /_authentik-proxy/authorize;
-    auth_request_set $ak_user $upstream_http_x_authentik_user;
-    proxy_set_header X-Owui-User $ak_user;
-    # timestamp+signature via njs/lua, or use a small sidecar that signs them
-    ...
-}
-```
-The HMAC headers must be **stripped** from all external traffic at the proxy so
-clients cannot forge them:
-```nginx
-proxy_unset_header X-Owui-User, X-Owui-Timestamp, X-Owui-Signature;  # ingress
-```
+## Troubleshooting
 
-## Environment variables (artifacts service)
-
-| Variable | Default | Purpose |
-|---|---|---|
-| `OPENWEBUI_HMAC_SECRET` | *(empty = disabled)* | shared HMAC key |
-| `OPENWEBUI_USER_HEADER` | `X-Owui-User` | username header |
-| `OPENWEBUI_TIMESTAMP_HEADER` | `X-Owui-Timestamp` | unix-seconds header |
-| `OPENWEBUI_SIGNATURE_HEADER` | `X-Owui-Signature` | hex HMAC of `"<user>\n<ts>"` |
-| `OPENWEBUI_GROUPS` | `ai-lab` | groups granted to header-authed users |
-| `OPENWEBUI_MAX_SKEW_SECONDS` | `120` | replay window |
+- **401 from /mcp**: the forwarded token is missing or invalid — reconnect the
+  connector; verify `WEBUI_SECRET_KEY` hasn't changed.
+- **403 "Unknown user"**: the user has never signed in to the gallery in a
+  browser; they need to do that once.
+- **403 "Forbidden"**: the user is not in the allowed group (`ALLOWED_GROUP`,
+  default `ai-lab`).
+- **App doesn't render**: check Open WebUI ≥ 0.13.1, stable `WEBUI_SECRET_KEY`,
+  and that the artifact HTML is ≤ 5 MB.

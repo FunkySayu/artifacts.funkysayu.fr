@@ -1,35 +1,51 @@
 # ai-artifacts
 
-A small self-hosted service where AI agents push artifacts (HTML reports,
+A small self-hosted service where AI agents publish artifacts (HTML reports,
 Markdown notes, JSON, text, images) and humans browse them in a dark web
 gallery. Authentication is delegated to **Authentik** (OIDC); access is
 restricted to members of a configurable group (`ai-lab` by default).
 
+Agents publish over **MCP** (`/mcp`, Streamable HTTP) with **per-user OAuth
+2.1** — Open WebUI forwards each user's own access token on every call and the
+service validates it against Authentik, so every artifact is published *as the
+signed-in user*. There are no API keys and no shared service account.
+
 ```
-Agent ──Bearer API key──▶ /api/artifacts  ──validate──▶ store + SQLite
+Agent ──MCP tools (per-user OAuth bearer)──▶ /mcp ──validate──▶ store + SQLite
 Browser ──Authentik OIDC──▶ /  gallery     ◀──uid / short-name views──
 ```
 
 ## Features
 
-- **Push API** (`/api/artifacts`) with per-user **API keys** (`art_…`) for agents
-- **Validation** on push: HTML completeness (rejects truncated uploads),
+- **MCP server at `/mcp`** (Streamable HTTP, stateless) with three tools:
+  `publish_artifact`, `list_artifacts`, `get_artifact` — acting as the
+  signed-in user, no shared keys
+- **MCP Apps**: `get_artifact` on an HTML artifact returns a self-contained
+  `ui://` resource (`text/html;profile=mcp-app`, ≤5 MB) that Open WebUI
+  renders inline in the chat
+- **Per-user auth**: bearer tokens validated against Authentik (userinfo, with
+  a JWKS fallback), mapped to the same identity browser sessions use;
+  first-seen users are rejected, never auto-created; group allow-list applies
+  to every call
+- **Validation** on publish: HTML completeness (rejects truncated uploads),
   balanced Markdown code fences, JSON parse, image magic-bytes + structural
-  check (Pillow), SVG well-formedness — errors return `422` with an actionable
+  check (Pillow), SVG well-formedness — errors come back with an actionable
   message
-- **MIME types**: `text/html`, `text/markdown`, `text/plain`, `application/json`,
-  `image/png|jpeg|gif|webp|svg+xml`
+- **MIME types**: `text/html`, `text/markdown`, `text/plain`,
+  `application/json`, `image/png|jpeg|gif|webp|svg+xml`
 - **URLs**: `/a/<uid>` plus optional meaningful short names, `/q3-report`
   (≥ 3 chars, `[a-z0-9][a-z0-9_-]*`, reserved slugs rejected, uniqueness checked)
-- **Authentik OIDC** login (auth code + PKCE), group allow-list
-  (`ALLOWED_GROUP`, comma-separated; group claim path configurable)
-- **Views** matching the mock: card grid, filter search, `Mine` / `All` scope,
-  MIME badges, tags, owner; per-type renderers — sandboxed HTML iframe
-  (scripts opt-in), rendered Markdown, pretty JSON, inline images
+- **Authentik OIDC** login (auth code + PKCE) for the browser gallery,
+  group allow-list (`ALLOWED_GROUP`, comma-separated; group claim path
+  configurable)
+- **Views**: card grid, filter search, `Mine` / `All` scope, MIME badges, tags,
+  owner; per-type renderers — sandboxed HTML iframe (scripts opt-in), rendered
+  Markdown, pretty JSON, inline images
 - **Visibility**: `public` (browseable by everyone in the group) or `private`
-- **Security**: raw artifacts served from a locked-down CSP sandbox so a pushed
-  HTML report can never read the site's cookies or call its API; API keys are
-  stored as SHA-256 hashes; signed OAuth state + PKCE; signed session cookies
+- **Security**: raw artifacts served from a locked-down CSP sandbox so a
+  published HTML report can never read the site's cookies or call its API;
+  signed OAuth state + PKCE; signed session cookies; the service stores no
+  user credentials
 
 ## Quick start (dev, no Authentik)
 
@@ -38,7 +54,7 @@ cd ai-artifacts
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 AUTH_MODE=mock SECRET_KEY=dev DATA_DIR=./data .venv/bin/uvicorn app.main:app --port 8090
 # browse http://127.0.0.1:8090  → auto-"logged in" as dev/ai-lab via /mock/login
-.venv/bin/python tests/test_app.py   # 70+ in-process e2e checks (no server needed)
+.venv/bin/python tests/test_app.py   # in-process checks incl. the MCP route (no sockets needed)
 ```
 
 ## Production deploy
@@ -115,6 +131,11 @@ docker compose up -d --build   # builds from your checkout instead of pulling GH
 If your provider puts groups elsewhere (e.g. a custom scope on a flow), set
 `AUTHENTIK_GROUP_CLAIMS=roles.groups,groups` (dot paths, tried in order).
 
+For the MCP connector (Open WebUI → this service), see
+[`docs/openwebui.md`](docs/openwebui.md): a second provider (or added scopes
+on the first) with `openid profile email groups offline_access` and the
+Open WebUI redirect URI.
+
 ### Behind a reverse proxy (Caddy example)
 
 ```
@@ -135,6 +156,7 @@ absolute; uvicorn runs with `--proxy-headers` so scheme/host come from
 | `AUTHENTIK_ISSUER` | | provider issuer URL |
 | `AUTHENTIK_CLIENT_ID` / `AUTHENTIK_CLIENT_SECRET` | | OAuth client |
 | `AUTHENTIK_DISCOVERY_URL` | `<issuer>/.well-known/openid-configuration` | override discovery |
+| `AUTHENTIK_USERINFO_URL` | from discovery | userinfo endpoint used to validate MCP bearer tokens |
 | `AUTHENTIK_GROUP_CLAIMS` | `groups,memberOf` | dot-paths to group claim in ID token |
 | `ALLOWED_GROUP` | `ai-lab` | comma-separated allowed groups |
 | `ADMIN_GROUP` | | bypasses group check |
@@ -143,25 +165,22 @@ absolute; uvicorn runs with `--proxy-headers` so scheme/host come from
 | `DATA_DIR` | `./data` | SQLite + blobs |
 | `MAX_UPLOAD_MB` | `25` | per-artifact limit |
 | `SESSION_HOURS` | `12` | session lifetime |
-| `OPENWEBUI_HMAC_SECRET` | off | enable signed-header auth (see docs/openwebui.md) |
+| `MCP_RESOURCE_URL` | `BASE_URL` | OAuth resource identifier advertised for `/mcp` |
+| `MCP_APP_MAX_KB` | `5120` | cap for inline MCP App HTML (Open WebUI limit is 5 MB) |
 
-## API for agents
+## MCP for agents
 
-Full agent-facing instructions (the "skill" an agent reads):
-[`docs/agent-skill.md`](docs/agent-skill.md). Open WebUI wiring:
-[`docs/openwebui.md`](docs/openwebui.md).
+The only push surface is the MCP endpoint at `/mcp`; agent-facing tool docs
+live in [`docs/agent-skill.md`](docs/agent-skill.md), and the Open WebUI /
+Authentik wiring in [`docs/openwebui.md`](docs/openwebui.md).
 
 ```bash
-# push (raw body)
-curl -X POST "$ARTIFACTS_URL/api/artifacts" \
-  -H "Authorization: Bearer $ARTIFACTS_TOKEN" \
-  -H "Content-Type: text/html" --data-binary @report.html
-
-# push with metadata + short name
-curl -X POST "$ARTIFACTS_URL/api/artifacts" \
-  -H "Authorization: Bearer $ARTIFACTS_TOKEN" \
-  -F "file=@notes.md;type=text/markdown" \
-  -F "title=Q3 notes" -F "short_name=q3-notes" -F "tags=reports,q3"
+# Quick smoke test (stateless streamable HTTP, JSON responses):
+curl -s https://artifacts.example.com/mcp \
+  -H "Authorization: Bearer <your-oauth-token>" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 ```
 
 Routes summary:
@@ -173,18 +192,18 @@ Routes summary:
 | `GET /<short-name>` | same, via short name (reserved words rejected) |
 | `GET /a/<uid>/raw` | raw bytes (sandboxed CSP for HTML) |
 | `GET /a/<uid>/iframe` | sandboxed HTML frame (`?scripts=1` opt-in) |
-| `POST /api/artifacts` | push: raw body / JSON / multipart |
-| `GET /api/artifacts[?scope&]` | list |
-| `GET/POST/DELETE /api/artifacts/<ident>[/content|/update]` | metadata, content, update, delete |
-| `GET /api/check-short?name=` | short-name availability |
+| `POST /upload` | web upload form |
+| `POST /a/<uid>/delete` | owner-only delete |
+| `GET/POST/DELETE /mcp` | MCP server (Streamable HTTP; per-user OAuth bearer) |
 | `GET /healthz` | liveness + config problems |
 
 ## Layout
 
 ```
 app/
-  main.py          routes (UI + API)
-  auth.py          OIDC PKCE flow, sessions, API tokens, OWUI HMAC headers
+  main.py          routes (browser gallery + /mcp mount)
+  mcp.py           MCP server: tools, auth gating, session manager lifespan
+  auth.py          OIDC PKCE flow, sessions, bearer-token validation
   config.py        env settings
   store.py         SQLite metadata + content-addressed blobs/ dir
   validation.py    per-MIME validation
@@ -192,9 +211,10 @@ app/
   static/          app.css / app.js
 docs/
   agent-skill.md   copy-paste skill for agents
-  openwebui.md     Open WebUI integration options
+  openwebui.md     Open WebUI + Authentik connector setup
 tests/
-  test_app.py      in-process e2e suite (70+ checks; run with .venv/bin/python)
+  test_app.py      in-process suite incl. MCP over the ASGI transport
+                   (run with .venv/bin/python — no server or sockets needed)
   e2e.sh           curl-based suite against a live server on :8090
   run.sh           boots mock-auth server + runs e2e.sh
 ```

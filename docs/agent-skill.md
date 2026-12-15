@@ -2,35 +2,80 @@
 name: publish-artifact
 description: >
   Publish reports and other generated files (HTML, Markdown, text, JSON, images)
-  to the team's ai-artifacts server so they get a stable URL and appear in the
-  ai-artifacts web gallery. Use whenever the agent generates a report, dashboard,
-  chart image, or document worth keeping.
+  to the team's ai-artifacts server via the /mcp tools (publish_artifact,
+  list_artifacts, get_artifact) so they get a stable URL and appear in the
+  ai-artifacts web gallery. Use whenever the agent generates a report,
+  dashboard, chart image, or document worth keeping.
 ---
 
 # Publishing an artifact to ai-artifacts
 
-## When to use
-Any time you produce a final deliverable meant for humans: an HTML report, a
-Markdown summary, a CSV/JSON dump, a chart/diagram image. Publish it and give
-the user the returned URL instead of (or in addition to) a local path.
+The ai-artifacts gallery exposes an MCP server at `/mcp` (Streamable HTTP).
+In Open WebUI it is connected once per user with OAuth 2.1 — see
+`docs/openwebui.md`. Every tool call runs as the signed-in user; there are no
+API keys.
 
-## Configuration
-- `ARTIFACTS_URL` — base URL of the server, e.g. `https://artifacts.example.com`
-- `ARTIFACTS_TOKEN` — an API key created in the web UI under **API keys**
-  (`/tokens`). Never hard-code it; read it from the environment.
+## Tools
 
-If either is missing, tell the user: "Open `<ARTIFACTS_URL>/tokens` in a browser
-(signed in with Authentik), create an API key, and export it as `ARTIFACTS_TOKEN`."
+### `publish_artifact`
 
-## Before pushing — self-check
+```
+publish_artifact(content, title="", description="", filename="",
+                 mime_type="", short_name="", tags=None, visibility="public")
+```
+
+- `content`: the full artifact as text. For binary content (images, PDFs),
+  prefix the base64 encoding with `__base64__`.
+- `filename`: pass it so MIME sniffing works (`report.html`, `chart.png`).
+- `short_name`: optional stable URL slug, ≥3 chars matching
+  `[a-z0-9][a-z0-9_-]{2,62}`; reserved words rejected; must be unique.
+- `tags`: list or comma-separated string.
+- `visibility`: `"public"` (default, everyone in the group sees it) or
+  `"private"` (only you).
+
+Success: `{"ok": true, "artifact": {...uid, short_name, url, short_url...},
+"message": "...published at <url>..."}`. Give the user the `url` (or
+`short_url`). Failures come back as `{"ok": false, "error": "..."}` — surface
+the error text; fix the input, don't retry blindly.
+
+### `list_artifacts`
+
+```
+list_artifacts(query="", limit=100)
+```
+
+Returns `{"ok": true, "count": N, "artifacts": [...]}` — the caller's own
+artifacts plus everyone's public ones. `query` matches titles, tags, uids and
+short names.
+
+### `get_artifact`
+
+```
+get_artifact(ident)
+```
+
+`ident` is a uid or short name. Returns metadata plus:
+
+- HTML (≤5 MB): `ui_resource` with `uri: "ui://artifact"`,
+  `mime_type: "text/html;profile=mcp-app"` and the full inlined document —
+  Open WebUI renders it inline in the chat.
+- text/JSON: `content`.
+- binary: `content_base64`.
+- missing/private: `{"ok": false, "error": "..."}`.
+
+## Before publishing — self-check
+
 The server re-validates, but fix these first to avoid a round-trip:
-1. HTML: the file must be complete — well-formed, no truncated tags. Opening tag
-   count matters: an unclosed `<div>`/`<html>` is rejected with 422.
-2. Markdown: must be non-empty UTF-8; fenced code blocks (` ``` `) must be balanced.
+
+1. HTML: the file must be complete — well-formed, no truncated tags. An
+   unclosed `<div>`/`<html>` is rejected.
+2. Markdown: must be non-empty UTF-8; fenced code blocks (``` ``` ```) must be
+   balanced.
 3. Images: must be a real PNG/JPEG/GIF/WebP/SVG (magic bytes are checked).
-4. Never push empty files.
+4. Never publish empty files.
 
 Quick local checks you can run:
+
 ```bash
 # HTML completeness (very rough): last 5 lines should contain a closing tag
 tail -c 200 report.html
@@ -40,94 +85,21 @@ grep -cE '^\s*(```|~~~)' notes.md
 file -b --mime-type report.html
 ```
 
-## Push
+## Supported MIME types
 
-### Simplest: raw body push
-`Content-Type` becomes the artifact's MIME type.
-
-```bash
-curl -fsS -X POST "$ARTIFACTS_URL/api/artifacts" \
-  -H "Authorization: Bearer $ARTIFACTS_TOKEN" \
-  -H "Content-Type: text/html" \
-  --data-binary @report.html
-```
-
-### With metadata (recommended)
-Use multipart so the title, a meaningful short name, and tags are set:
-
-```bash
-curl -fsS -X POST "$ARTIFACTS_URL/api/artifacts" \
-  -H "Authorization: Bearer $ARTIFACTS_TOKEN" \
-  -F "file=@report.html;type=text/html" \
-  -F "title=Q3 Infrastructure Review" \
-  -F "short_name=q3-infra-review" \
-  -F "tags=reports,q3,infra" \
-  -F "description=Quarterly review generated 2026-12-14"
-```
-
-Or JSON (text formats; base64-encode `content_base64` for images):
-
-```bash
-curl -fsS -X POST "$ARTIFACTS_URL/api/artifacts" \
-  -H "Authorization: Bearer $ARTIFACTS_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d "$(python3 -c 'import json,base64;print(json.dumps({
-        "content": open("notes.md").read(),
-        "mime_type": "text/markdown",
-        "title": "Q3 notes",
-        "short_name": "q3-notes",
-        "tags": ["reports","q3"]}))')"
-```
-
-### Supported MIME types
 `text/html`, `text/markdown`, `text/plain`, `application/json`,
 `image/png`, `image/jpeg`, `image/gif`, `image/webp`, `image/svg+xml`.
 
-### Short names
-- Optional, but use one when the artifact matters: ≥ 3 chars, `[a-z0-9][a-z0-9_-]*`.
-- Pick something meaningful and kebab-cased from the title (`q3-infra-review`).
-- If taken (400 error), check availability and pick a variant:
-  `GET $ARTIFACTS_URL/api/check-short?name=q3-infra-review`
-  → `{"ok": true, "available": false}`. Try `q3-infra-review-2`, or omit the
-  short name and use only the uid URL.
-- Reserve `private` visibility with `-F "visibility=private"` if the artifact
-  shouldn't appear in the shared "All" gallery.
-
-## Response handling
-A successful push returns `201`:
-```json
-{"ok": true, "warnings": [], "artifact": {
-  "uid": "6f2a…", "short_name": "q3-infra-review",
-  "url": "https://artifacts.example.com/a/6f2a…",
-  "short_url": "https://artifacts.example.com/q3-infra-review",
-  "content_url": "https://artifacts.example.com/a/6f2a…/raw"}}
-```
-Give the user the `url` (or `short_url` when set). `warnings` are non-fatal
-(e.g. declared MIME differed from detected) — mention them if any.
-
-Errors: `401` invalid/missing token, `403` not in the allowed group,
-`400` bad input (incl. taken short name), `422` content failed validation
-(`error` says what to fix), `413` too large. On `422`, fix the content and
-re-push; do not retry blindly.
-
-## Other operations
-```bash
-# List what you published / everyone published
-curl -s -H "Authorization: Bearer $ARTIFACTS_TOKEN" "$ARTIFACTS_URL/api/artifacts?scope=mine"
-curl -s -H "Authorization: Bearer $ARTIFACTS_TOKEN" "$ARTIFACTS_URL/api/artifacts?scope=all&q=report"
-
-# Fetch metadata or content
-curl -s -H "Authorization: Bearer $ARTIFACTS_TOKEN" "$ARTIFACTS_URL/api/artifacts/<uid>"
-curl -s -H "Authorization: Bearer $ARTIFACTS_TOKEN" "$ARTIFACTS_URL/api/artifacts/<uid>/content"
-
-# Update metadata (title, tags, short_name, visibility) / delete (owner only)
-curl -s -X POST -H "Authorization: Bearer $ARTIFACTS_TOKEN" -H "Content-Type: application/json" \
-  -d '{"tags":["reports","v2"]}' "$ARTIFACTS_URL/api/artifacts/<uid>/update"
-curl -s -X DELETE -H "Authorization: Bearer $ARTIFACTS_TOKEN" "$ARTIFACTS_URL/api/artifacts/<uid>"
-```
-
 ## Updating an existing report
-Re-pushing creates a **new** uid. If the URL was already shared, prefer updating
-in place is not supported for content (immutability is intentional): push the new
-version with a versioned short name (`q3-infra-review-v2`) and, if you own the
-old one, delete it.
+
+Publishing again creates a **new** uid (immutability is intentional). If the
+URL was already shared, publish the new version with a versioned short name
+(`q3-infra-review-v2`) and tell the user; the old one stays unless its owner
+deletes it from the gallery.
+
+## If the user is not set up
+
+A `403 Unknown user` means the user has never signed in to the gallery via
+the browser — ask them to open the gallery URL once and sign in with
+Authentik, then retry. A `403 Forbidden` means they are not in the allowed
+group (`ai-lab` by default).

@@ -1,12 +1,19 @@
-"""Authentication: Authentik OIDC (authorization code + PKCE), mock mode, and API tokens."""
+"""Authentication: Authentik OIDC flow (browser sessions) + session cookies.
+
+This module owns the OAuth *flow*: discovery, the login redirect, the token
+exchange, ID-token verification and the signed session cookie. "Who is this
+request" lives in ``app.identity`` (shared by the browser session surface and
+the MCP bearer surface); ``Auth.user_for_bearer_token`` delegates there.
+
+The old manual push mechanisms (per-user API keys and the shared HMAC header
+mode) were removed in favour of MCP with per-user OAuth 2.1 sign-in.
+"""
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import re
 import secrets
-import time
 from urllib.parse import urlencode
 
 import httpx
@@ -36,6 +43,10 @@ class DiscoveryError(Exception):
     """Raised for any OIDC configuration / protocol failure."""
 
 
+class AuthError(Exception):
+    """Raised when a bearer token cannot be turned into an authorized user."""
+
+
 class Auth:
     def __init__(self, store: Store, settings: Settings):
         self.store = store
@@ -43,6 +54,7 @@ class Auth:
         self._serializer = URLSafeTimedSerializer(settings.resolved_session_secret(), salt="session")
         self._state_serializer = URLSafeTimedSerializer(settings.resolved_session_secret(), salt="oauth-state")
         self._jwk_clients: dict[str, jwt.PyJWKClient] = {}
+        self._identity = None  # lazily-built IdentityResolver (avoids an import cycle)
 
     # ---------------- sessions ----------------
     def create_session_cookie(self, response, user: User) -> None:
@@ -69,7 +81,7 @@ class Auth:
             return None
         return self.store.get_user(data.get("uid", -1))
 
-    # ---------------- OIDC ----------------
+    # ---------------- OIDC discovery ----------------
     async def discovery(self) -> dict:
         url = self.settings.discovery_url
         try:
@@ -180,7 +192,29 @@ class Auth:
             raise DiscoveryError("ID token nonce mismatch")
         return claims
 
-    # ---------------- claims -> user ----------------
+    def jwk_client_for(self, jwks_uri: str) -> jwt.PyJWKClient:
+        """Shared JWKS client cache (used by the identity layer's bearer validation)."""
+        return self._jwk_client_for(jwks_uri)
+
+    # ---------------- bearer tokens (delegated to the identity layer) ----------------
+    @property
+    def identity(self):
+        """The shared IdentityResolver (built lazily to avoid an import cycle)."""
+        if self._identity is None:
+            from .identity import IdentityResolver
+            self._identity = IdentityResolver(self.store, self)
+        return self._identity
+
+    async def user_for_bearer_token(self, token: str) -> tuple[User, list[str]]:
+        """Validate a forwarded OAuth access token and map it to a user.
+
+        Delegates to the shared identity layer (``app.identity``), which tries
+        the IdP userinfo endpoint first and falls back to JWKS verification.
+        Raises AuthError for anything that is not a valid, authorized identity.
+        """
+        return await self.identity.user_for_bearer_token(token)
+
+    # ---------------- claims -> user (browser login) ----------------
     def user_from_claims(self, claims: dict) -> tuple[User, list[str]]:
         groups = extract_groups(claims, self.settings.group_claim_paths)
         external_id = claims.get("sub") or claims.get("uid") or claims.get("preferred_username")
@@ -192,14 +226,7 @@ class Auth:
         name = claims.get("name") or claims.get("given_name")
         email = claims.get("email")
         ext = f"authentik:{external_id}"
-        # If this username first appeared via an Open WebUI signed header, adopt
-        # that row so artifacts pushed earlier stay visible after real login.
-        existing = self.store.get_user_by_username(username)
-        if existing is not None and existing.external_id.startswith("owui:"):
-            self.store.adopt_user(existing.id, ext, email, name, groups)
-            user = self.store.get_user(existing.id)
-        else:
-            user = self.store.upsert_user(ext, username, email, name, groups)
+        user = self.store.upsert_user(ext, username, email, name, groups)
         return user, groups
 
     def is_allowed(self, groups: list[str]) -> bool:
@@ -249,56 +276,9 @@ def get_store(request: Request) -> Store:
 
 
 def current_user_or_none(request: Request) -> User | None:
-    """Session cookie (browser), Bearer API token (agent), or signed Open WebUI header."""
+    """Session cookie (browser) only — agents use the MCP route now."""
     auth: Auth = get_auth(request)
-    user = auth.session_user(request)
-    if user is not None:
-        return user
-    header = request.headers.get("authorization", "")
-    if header.lower().startswith("bearer "):
-        user = auth.store.authenticate_token(header[7:].strip())
-        if user is not None:
-            return user
-    return owui_header_user(request, auth) or None
-
-
-def owui_header_user(request: Request, auth: "Auth") -> User | None:
-    """Authenticate from an HMAC-signed header injected by Open WebUI middleware.
-
-    The caller (e.g. an Open WebUI custom function / reverse proxy) must send:
-      X-Owui-User: <username>
-      X-Owui-Timestamp: <unix seconds>
-      X-Owui-Signature: hex(hmac_sha256(secret, "<username>\\n<timestamp>"))
-    """
-    import hashlib
-    import hmac
-    import time
-
-    s = auth.settings
-    if not s.owui_hmac_secret:
-        return None
-    username = request.headers.get(s.owui_user_header, "").strip()
-    timestamp = request.headers.get(s.owui_timestamp_header, "").strip()
-    signature = request.headers.get(s.owui_signature_header, "").strip()
-    if not (username and timestamp and signature):
-        return None
-    try:
-        ts = int(timestamp)
-    except ValueError:
-        return None
-    if abs(time.time() - ts) > s.owui_max_skew_seconds:
-        return None
-    expected = hmac.new(s.owui_hmac_secret.encode(), f"{username}\n{timestamp}".encode(),
-                        hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(expected, signature):
-        return None
-    uname = normalize_username(username)
-    existing = auth.store.get_user_by_username(uname)
-    if existing is not None and existing.external_id.startswith("authentik:"):
-        # A real Authentik identity exists for this username: honour it.
-        return existing
-    groups = list(s.owui_groups)
-    return auth.store.upsert_user(f"owui:{uname}", uname, f"{uname}@openwebui.local", uname, groups)
+    return auth.session_user(request)
 
 
 def require_browser_user(request: Request) -> User:

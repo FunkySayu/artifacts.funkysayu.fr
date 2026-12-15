@@ -23,7 +23,6 @@
   <div class="spacer"></div>
   <button class="btn primary" id="btn-upload" type="button"
           data-upload-action="/upload?scope={{ scope }}&q={{ q | urlencode }}">Upload</button>
-  <a class="btn ghost" href="/tokens">+ New API key</a>
 </div>
 
 {% if artifacts %}
@@ -54,7 +53,7 @@
 <div class="empty">
   <div class="empty-glyph">&#x2B22;</div>
   <p>No artifacts yet{% if q %} matching &ldquo;{{ q }}&rdquo;{% endif %}.</p>
-  <p class="hint">Push one from an agent with <code>curl -H "Authorization: Bearer &lt;token&gt;" -T report.html {{ request.url.scheme }}://{{ request.url.netloc }}/api/artifacts?title=My+report</code></p>
+  <p class="hint">Agents publish here over MCP: point an Open WebUI MCP connector at <code>{{ request.url.scheme }}://{{ request.url.netloc }}/mcp</code> (see docs/openwebui.md).</p>
 </div>
 {% endif %}
 {% endblock %}
