@@ -1,0 +1,10 @@
+body { max-width: 900px; margin: 0; padding: 22px 28px; background: #171717; color: #ececec; font: 15px/1.6 system-ui, sans-serif; }
+a { color: #ececec; text-decoration: underline; }
+img { max-width: 100%; }
+h1, h2, h3 { border-bottom: 1px solid #2f2f2f; padding-bottom: 6px; }
+code { background: #262626; border-radius: 5px; padding: 2px 6px; }
+pre { background: #262626; border-radius: 8px; padding: 14px; overflow: auto; }
+pre code { padding: 0; }
+table { border-collapse: collapse; }
+th, td { border: 1px solid #2f2f2f; padding: 6px 12px; }
+blockquote { border-left: 3px solid #676767; margin-left: 0; padding-left: 14px; color: #9b9b9b; }

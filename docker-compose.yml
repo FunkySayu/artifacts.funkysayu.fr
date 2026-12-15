@@ -17,15 +17,14 @@ services:
       SECRET_KEY: ${SECRET_KEY:?set in .env}
       BASE_URL: ${BASE_URL:-}            # e.g. https://artifacts.example.com
       # ---- optional ----
-      ALLOWED_GROUP: ${ALLOWED_GROUP:-ai-lab}
-      AUTHENTIK_GROUP_CLAIMS: ${AUTHENTIK_GROUP_CLAIMS:-groups,memberOf}
-      ADMIN_GROUP: ${ADMIN_GROUP:-}
       AUTH_MODE: ${AUTH_MODE:-authentik}
       MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-25}
       SESSION_HOURS: ${SESSION_HOURS:-12}
-      # ---- optional: MCP ----
-      # MCP_RESOURCE_URL: ${MCP_RESOURCE_URL:-}   # OAuth resource identifier for /mcp (defaults to BASE_URL)
-      # MCP_APP_MAX_KB: ${MCP_APP_MAX_KB:-5120}    # inline MCP App HTML cap (Open WebUI limit is 5 MB)
+      AUTHENTIK_DISCOVERY_URL: ${AUTHENTIK_DISCOVERY_URL:-}
+      AUTHENTIK_USERINFO_URL: ${AUTHENTIK_USERINFO_URL:-}
+      POST_LOGOUT_REDIRECT: ${POST_LOGOUT_REDIRECT:-}
+      MCP_RESOURCE_URL: ${MCP_RESOURCE_URL:-}
+      MCP_APP_MAX_KB: ${MCP_APP_MAX_KB:-5120}
     volumes:
       - artifacts-data:/srv/ai-artifacts/data
 

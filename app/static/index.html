@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ai-artifacts</title>
+<link rel="icon" href="/_/static/favicon.svg">
+<link rel="stylesheet" href="/_/static/app.css">
+<script type="module" src="/_/static/index.js"></script>
+</head>
+<body>
+<header>
+  <a class="brand" href="/">⬢ ai-artifacts</a>
+  <span id="name" class="dim"></span>
+  <button id="logout" class="btn">Sign out</button>
+</header>
+<main>
+  <form id="filter" class="toolbar">
+    <input type="search" name="q" placeholder="Filter by title, tag or uid" aria-label="Filter" autofocus>
+    <select name="mine" aria-label="Scope">
+      <option value="true">Mine</option>
+      <option value="false">All</option>
+    </select>
+    <button type="button" id="open-upload" class="btn primary">Upload</button>
+  </form>
+  <div id="grid" class="grid"></div>
+</main>
+
+<dialog>
+  <form id="upload">
+    <h2>Upload artifact</h2>
+    <label>File <input type="file" name="file" required></label>
+    <label>Title <input name="title" placeholder="defaults to filename"></label>
+    <label>Short name <input name="short_name" pattern="[a-z0-9][a-z0-9_\-]{3,62}" placeholder="optional, 4+ characters, e.g. q3-report"></label>
+    <label>Visibility
+      <select name="visibility">
+        <option value="public">Public (anyone with the link)</option>
+        <option value="private">Private (only me)</option>
+      </select>
+    </label>
+    <label>Tags <input name="tags" placeholder="reports, q3"></label>
+    <label>Description <textarea name="description" rows="2"></textarea></label>
+    <p class="error" role="alert"></p>
+    <div class="actions">
+      <button type="button" id="close-upload" class="btn">Cancel</button>
+      <button class="btn primary">Upload</button>
+    </div>
+  </form>
+</dialog>
+</body>
+</html>
