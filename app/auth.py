@@ -11,6 +11,7 @@ mode) were removed in favour of MCP with per-user OAuth 2.1 sign-in.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import re
 import secrets
