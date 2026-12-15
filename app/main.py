@@ -10,15 +10,19 @@ from urllib.parse import quote_plus
 
 import markdown as md
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
+from . import artifacts as art
+from .artifacts import ArtifactError, SLUG_RE
 from .auth import Auth, DiscoveryError, current_user_or_none
 from .config import RESERVED_SLUGS, settings
+from .identity import IdentityResolver
 from .mcp import install_mcp
+from .permissions import Permission, permission
 from .sanitize import sanitize_html
-from .store import Store, User, valid_short_name
+from .store import Store, User
 from .validation import INLINE_MIME_TYPES, ValidationError, detect_and_validate
 
 log = logging.getLogger("ai-artifacts")
@@ -28,8 +32,10 @@ BASE_DIR = Path(__file__).resolve().parent
 app = FastAPI(title="ai-artifacts", docs_url=None, redoc_url=None)
 store = Store(settings.data_dir)
 auth = Auth(store, settings)
+identity = IdentityResolver(store, auth)
 app.state.store = store
 app.state.auth = auth
+app.state.identity = identity
 
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 templates.env.filters["basename"] = lambda p: Path(p).name
@@ -176,57 +182,16 @@ def _abs_url(request: Request, path: str) -> str:
 
 
 def _artifact_payload(meta, request: Request) -> dict:
-    return {
-        "uid": meta.uid,
-        "short_name": meta.short_name,
-        "title": meta.title,
-        "description": meta.description,
-        "mime_type": meta.mime_type,
-        "tags": meta.tags,
-        "visibility": meta.visibility,
-        "size_bytes": meta.size_bytes,
-        "checksum": meta.checksum,
-        "owner": meta.owner_username,
-        "created_at": meta.created_at,
-        "updated_at": meta.updated_at,
-        "url": _abs_url(request, f"/a/{meta.uid}"),
-        "short_url": _abs_url(request, f"/{meta.short_name}") if meta.short_name else None,
-        "content_url": _abs_url(request, f"/a/{meta.uid}/raw"),
-    }
+    payload = art.payload(meta, _abs_url(request, ""))
+    payload["content_url"] = _abs_url(request, f"/a/{meta.uid}/raw")
+    return payload
 
 
 def _resolve_or_404(ident: str):
-    meta = None
-    if re.fullmatch(r"[a-f0-9]{4,64}", ident or ""):
-        meta = store.get_artifact_by_uid(ident)
-        if meta is None:  # maybe prefix match like paste sites
-            pass
-    if meta is None:
-        meta = store.get_artifact_by_short_name(ident.lower())
-    if meta is None:
+    try:
+        return art.resolve(store, ident)
+    except ArtifactError:
         raise HTTPException(status_code=404, detail="Artifact not found")
-    return meta
-
-
-def _can_view(meta, user: User) -> bool:
-    return meta.visibility == "public" or meta.owner_id == user.id
-
-
-def _parse_tags(raw) -> list[str]:
-    if raw is None:
-        return []
-    if isinstance(raw, str):
-        parts = re.split(r"[,\s]+", raw)
-    elif isinstance(raw, list):
-        parts = [str(p) for p in raw]
-    else:
-        parts = []
-    tags = []
-    for p in parts:
-        p = re.sub(r"^#+", "", p.strip()).lower()
-        if p and re.fullmatch(r"[a-z0-9._-]{1,40}", p) and p not in tags:
-            tags.append(p)
-    return tags[:20]
 
 
 # ---------------------------------------------------------------- browser: list + views
@@ -243,8 +208,11 @@ async def index(request: Request, q: str = "", scope: str = "mine",
 
 
 @app.get("/a/{uid}", response_class=HTMLResponse)
-async def view_uid(request: Request, uid: str, user: User = Depends(user_required)):
-    meta = _resolve_or_404(uid)
+@permission(Permission.VIEW, resolve="uid")
+async def view_uid(request: Request, uid: str):
+    # The permission decorator resolved + checked the artifact already.
+    meta = request.state.meta
+    user = request.state.user
     return await _render_view(request, meta, user)
 
 
@@ -259,7 +227,9 @@ def _load_text(meta) -> str | None:
 
 
 async def _render_view(request: Request, meta, user: User) -> HTMLResponse:
-    if not _can_view(meta, user):
+    # Callers are guarded by @permission(Permission.VIEW); this is a
+    # defense-in-depth check for any future non-decorated caller.
+    if not art.can_view(meta, user):
         return _auth_error_page(request, "This artifact is private.", status=403)
     raw_url = f"/a/{meta.uid}/raw"
     body_text = _load_text(meta) if meta.mime_type.startswith(("text/", "application/json")) else None
@@ -284,12 +254,15 @@ async def _render_view(request: Request, meta, user: User) -> HTMLResponse:
 
 
 @app.get("/a/{uid}/raw")
-async def raw(request: Request, uid: str, download: bool = False,
-              user: User = Depends(user_required)):
-    meta = _resolve_or_404(uid)
-    if not _can_view(meta, user):
-        raise HTTPException(status_code=403, detail="This artifact is private.")
+@permission(Permission.VIEW, resolve="uid")
+async def raw(request: Request, uid: str):
+    meta = request.state.meta
+    # Read query params directly: the permission decorator pins the wrapper
+    # signature, so extra handler params are not forwarded.
+    download = request.query_params.get("download", "").lower() in ("1", "true", "yes")
     path = store.blob_abs_path(meta)
+    if meta is None:  # pragma: no cover - defensive
+        raise HTTPException(status_code=404, detail="Artifact not found")
     if not path.exists():
         raise HTTPException(status_code=410, detail="Blob missing from storage.")
     content = path.read_bytes()
@@ -307,12 +280,13 @@ async def raw(request: Request, uid: str, download: bool = False,
 
 
 @app.get("/a/{uid}/iframe")
-async def iframe(request: Request, uid: str, scripts: bool = False,
-                 user: User = Depends(user_required)):
+@permission(Permission.VIEW, resolve="uid")
+async def iframe(request: Request, uid: str):
     """Sandboxed frame used by the HTML viewer."""
-    meta = _resolve_or_404(uid)
-    if not _can_view(meta, user):
-        raise HTTPException(status_code=403, detail="This artifact is private.")
+    meta = request.state.meta
+    # Read query params directly: the permission decorator pins the wrapper
+    # signature, so extra handler params are not forwarded.
+    scripts = request.query_params.get("scripts", "").lower() in ("1", "true", "yes")
     if not meta.mime_type.startswith("text/html"):
         raise HTTPException(status_code=400, detail="iframe view only available for HTML artifacts")
     path = store.blob_abs_path(meta)
@@ -345,43 +319,22 @@ async def ui_upload(request: Request, file: UploadFile = File(...), title: str =
     content = await file.read()
     try:
         mime, warning = detect_and_validate(content, file.filename, file.content_type)
-        meta = _create_artifact(user=user, content=content, filename=file.filename,
-                                mime=mime, title=title or (file.filename or "Untitled artifact"),
-                                short_name=short_name, tags=tags, description=description,
-                                visibility=visibility)
+        meta = art.create_artifact(store=store, user=user, content=content,
+                                   filename=file.filename, mime=mime,
+                                   title=title or (file.filename or "Untitled artifact"),
+                                   short_name=short_name, tags=tags, description=description,
+                                   visibility=visibility)
     except (ValidationError, ValueError) as exc:
         return back(str(exc))
     log.info("ui upload: %s (%s) by %s", meta.title, meta.uid, user.username)
     return RedirectResponse(f"/a/{meta.uid}", status_code=302)
 
 
-def _create_artifact(*, user: User, content: bytes, filename: str | None, mime: str,
-                     title: str, short_name: str, tags, description: str,
-                     visibility: str):
-    sn = (short_name or "").strip().lower()
-    if sn:
-        if not valid_short_name(sn):
-            raise ValueError("short_name must be at least 3 characters: lowercase letters, digits, '-' or '_', starting with a letter or digit.")
-        if sn in RESERVED_SLUGS:
-            raise ValueError(f"short_name '{sn}' is reserved.")
-        if store.short_name_exists(sn):
-            raise ValueError(f"short_name '{sn}' is already taken.")
-    vis = visibility if visibility in ("public", "private") else "public"
-    meta = store.create_artifact(
-        title=(title or filename or "Untitled artifact")[:200],
-        description=(description or "")[:2000],
-        mime_type=mime, owner_id=user.id, tags=_parse_tags(tags),
-        visibility=vis, content=content, short_name=sn or None,
-    )
-    return meta
-
-
 @app.post("/a/{uid}/delete")
-async def ui_delete(uid: str, request: Request, user: User = Depends(user_required)):
-    meta = _resolve_or_404(uid)
-    if meta.owner_id != user.id:
-        raise HTTPException(status_code=403, detail="Only the owner can delete an artifact.")
-    store.delete_artifact(meta.id)
+@permission(Permission.OWNER, resolve="uid")
+async def ui_delete(request: Request, uid: str):
+    # The permission decorator already verified ownership.
+    store.delete_artifact(request.state.meta.id)
     return RedirectResponse("/", status_code=302)
 
 
@@ -390,14 +343,15 @@ async def ui_delete(uid: str, request: Request, user: User = Depends(user_requir
 # must not shadow the routes above.
 
 @app.get("/{slug}")
-async def view_short(request: Request, slug: str, user: User = Depends(user_required)):
-    """Short-name route: /<short-name> resolves to the artifact."""
+@permission(Permission.VIEW, resolve="slug")
+async def view_short(request: Request, slug: str):
+    """Short-name route: /<short-name> resolves to the artifact (same view as /a/{uid})."""
     slug = slug.lower().strip("/")
-    if slug in RESERVED_SLUGS or not _SLUG_RE.match(slug):
+    if slug in RESERVED_SLUGS or not SLUG_RE.match(slug):
         raise HTTPException(status_code=404, detail="Not found")
-    meta = store.get_artifact_by_short_name(slug)
-    if meta is None:
-        raise HTTPException(status_code=404, detail=f"No artifact with short-name '{slug}'")
+    # The permission decorator resolved + checked the artifact via the slug.
+    meta = request.state.meta
+    user = request.state.user
     return await _render_view(request, meta, user)
 
 
@@ -417,8 +371,9 @@ async def http_exception_handler(request: Request, exc: HTTPException):
 
 # The MCP endpoint (/mcp, Streamable HTTP, per-user OAuth bearer auth) is the
 # only push surface; it also starts the MCP session manager's task group via
-# the app lifespan.
-install_mcp(app, store, auth)
+# the app lifespan. Identity resolution is shared with the browser surface
+# (app/identity.py), so both admit the same user records.
+install_mcp(app, store, identity)
 
 
 # ---------------------------------------------------------------- startup banner

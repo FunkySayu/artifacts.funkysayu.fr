@@ -24,6 +24,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 import app.main as m  # noqa: E402
 from app.auth import Auth, AuthError  # noqa: E402
 from app.mcp import _mcp_session  # noqa: E402
+from app.permissions import Permission, permission  # noqa: E402
 
 PASS = FAIL = 0
 
@@ -234,6 +235,8 @@ async def main():
             }, rid=7, token="tok-alice"))
             sc = res.get("structuredContent") or {}
             check("publish private ok", sc.get("ok") is True, str(sc)[:200])
+            # Keep the private artifact alive for the post-MCP permission checks.
+            globals()["_priv_uid"] = (sc.get("artifact") or {}).get("uid")
             res = result_of(await call_tool("get_artifact", {"ident": "private-thing"}, rid=8, token="tok-bob"))
             sc = res.get("structuredContent") or {}
             check("private artifact hidden from bob",
@@ -283,6 +286,12 @@ async def main():
             check("get missing artifact -> ok:false",
                   sc.get("ok") is False and "No artifact" in sc.get("error", ""), str(sc)[:200])
 
+            # identity unification: bearer and browser session resolve to ONE record.
+            alice_user = m.store.get_user_by_username("alice")
+            check("alice bearer maps to mock-alice record",
+                  alice_user is not None and alice_user.external_id == "mock-alice",
+                  str(alice_user))
+
             # --- transport requirements ---
             r = await mcp_post({"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
                                accept="application/json")
@@ -306,6 +315,18 @@ async def main():
     check("index after mcp session", r.status_code == 200, r.text[:120])
     r = alice.get(f"/a/{uid}")
     check("view published html artifact", r.status_code == 200, r.text[:120])
+    # Short-name parity: /<slug> must render the SAME view as /a/{uid}, no redirect.
+    r = alice.get("/mcp-test-html")
+    check("short-name route renders view (200, no redirect)",
+          r.status_code == 200 and "MCP Test HTML" in r.text,
+          f"{r.status_code} {r.headers.get('location', '')}")
+    r = alice.get(f"/{uid}")
+    check("uid-as-slug route also resolves", r.status_code == 200, r.text[:120])
+    # raw + iframe still work through the permission decorator
+    r = alice.get(f"/a/{uid}/raw")
+    check("raw artifact ok", r.status_code == 200, r.text[:120])
+    r = alice.get(f"/a/{uid}/iframe")
+    check("iframe artifact ok", r.status_code == 200, r.text[:120])
     # The delete route only accepts POST; GET on it hits the short-name catch-all
     # (404). The POST itself must redirect to the gallery.
     r = alice.post(f"/a/{uid}/delete")
@@ -313,6 +334,38 @@ async def main():
           f"{r.status_code} {r.headers.get('location')}")
     r = alice.get(f"/a/{uid}")
     check("artifact gone after delete", r.status_code == 404, r.text[:120])
+
+    # ---------------------------------------------------------------- permission layer
+    # Private artifact: owner can view, non-owner cannot (via /a/{uid} and /<slug>).
+    priv_meta = m.store.get_artifact_by_short_name("private-thing")
+    check("private artifact exists for permission tests", priv_meta is not None)
+    r = alice.get("/private-thing")
+    check("owner views private artifact by slug", r.status_code == 200, r.text[:120])
+    bob_client = TestClient(m.app, follow_redirects=False)
+    r = bob_client.get("/mock/login?username=bob", follow_redirects=True)
+    check("mock login bob", r.status_code == 200, r.text[:120])
+    r = bob_client.get("/private-thing")
+    check("non-owner blocked on private by slug (403)", r.status_code == 403, r.text[:120])
+    r = bob_client.get(f"/a/{priv_meta.uid}")
+    check("non-owner blocked on private by uid (403)", r.status_code == 403, r.text[:120])
+    r = bob_client.post(f"/a/{priv_meta.uid}/delete")
+    check("non-owner cannot delete (403)", r.status_code == 403, r.text[:120])
+    r = bob_client.get(f"/a/{priv_meta.uid}/raw")
+    check("non-owner cannot fetch private raw (403)", r.status_code == 403, r.text[:120])
+
+    # Identity surface separation: a bearer token must NOT admit browser
+    # routes. Use a client with NO session cookie (alice's client is
+    # logged in, so the session alone would admit her).
+    anon_client = TestClient(m.app, follow_redirects=False)
+    r = anon_client.get(f"/a/{priv_meta.uid}",
+                        headers={"Authorization": "Bearer tok-alice"})
+    check("bearer token does not admit browser route", r.status_code == 302,
+          f"{r.status_code} {r.headers.get('location', '')}")
+
+    # identity layer: one user record for session + bearer (same external id).
+    bob_user = m.store.get_user_by_username("bob")
+    check("bob has single user record", bob_user is not None and bob_user.external_id == "mock-bob",
+          str(bob_user))
 
 
 asyncio.run(main())
