@@ -106,6 +106,24 @@ call, which the user confirms.
 Errors come back as JSON results (`{"ok": false, "error": "..."}`) — the agent
 should surface the message to the user rather than retrying blindly.
 
+## 5. OAuth discovery (RFC 9728)
+
+The service serves **Protected Resource Metadata** so MCP clients can discover
+how to authorize without guessing:
+
+- `GET /.well-known/oauth-protected-resource` (and the `/mcp` variant)
+  returns the resource indicator, the Authentik issuer as
+  `authorization_servers`, and `scopes_supported`.
+- A `401` from `/mcp` carries
+  `WWW-Authenticate: Bearer realm="ai-artifacts", resource_metadata="..."`
+  pointing at that document.
+- `client_id_metadata_document_supported` is explicitly `false` (Authentik
+  cannot do CIMD — see the note in step 1), so clients fall through to the
+  static/DCR paths.
+
+These paths are unauthenticated by design — clients fetch them before they
+have any credentials.
+
 ## Troubleshooting
 
 - **401 from /mcp**: the forwarded token is missing or invalid — reconnect the

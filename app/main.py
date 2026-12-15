@@ -10,7 +10,7 @@ from urllib.parse import quote_plus
 
 import markdown as md
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
@@ -54,7 +54,11 @@ async def healthz():
 
 # /mcp is public in the sense that the browser session middleware does not
 # guard it — it carries its own per-request OAuth bearer auth (see app/mcp.py).
-PUBLIC_PREFIXES = ("/login", "/callback", "/mock/", "/static/", "/healthz", "/favicon", "/mcp")
+# The /.well-known/ OAuth discovery paths (RFC 9728 protected-resource
+# metadata, RFC 8414 authorization-server metadata) must also be reachable
+# unauthenticated: MCP clients fetch them before they have any credentials.
+PUBLIC_PREFIXES = ("/login", "/callback", "/mock/", "/static/", "/healthz", "/favicon", "/mcp",
+                   "/.well-known/")
 
 
 @app.middleware("http")
@@ -356,6 +360,33 @@ async def view_short(request: Request, slug: str):
 
 
 # ---------------------------------------------------------------- error handlers
+
+# ------------------------------------------------- OAuth discovery (RFC 9728)
+
+# MCP clients (Open WebUI, Claude, ...) discover how to authorize against this
+# server via the Protected Resource Metadata document. Without it they fall
+# back to guessing well-known URLs, get the browser-login redirect, and fail
+# to connect. Registered BEFORE the catch-all slug route so /.well-known/* is
+# never treated as a short name.
+
+
+@app.get("/.well-known/oauth-protected-resource")
+@app.get("/.well-known/oauth-protected-resource/mcp")
+async def oauth_protected_resource(request: Request):
+    """RFC 9728 Protected Resource Metadata for the /mcp resource."""
+    base = auth.absolute_base(request)
+    resource = (settings.mcp_resource_url or base).rstrip("/")
+    doc = {
+        "resource": resource,
+        "authorization_servers": [settings.authentik_issuer.rstrip("/")] if settings.authentik_issuer else [],
+        "bearer_methods_supported": ["header"],
+        "scopes_supported": ["openid", "profile", "email", "groups", "offline_access"],
+        # We do NOT support Client ID Metadata Documents; clients should use
+        # static registration or DCR against the authorization server.
+        "client_id_metadata_document_supported": False,
+    }
+    return JSONResponse(doc, headers={"Cache-Control": "public, max-age=300"})
+
 
 @app.exception_handler(HTTPException)
 async def http_exception_handler(request: Request, exc: HTTPException):
