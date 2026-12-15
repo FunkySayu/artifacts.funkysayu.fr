@@ -77,9 +77,15 @@ def create_artifact(*, store: Store, user: User, content: bytes, filename: str |
     )
 
 
-def can_view(meta, user: User) -> bool:
-    """True when the user may view the artifact (public, or their own)."""
-    return meta.visibility == "public" or meta.owner_id == user.id
+def can_view(meta, user: User | None) -> bool:
+    """True when the caller may view the artifact.
+
+    Public artifacts are world-readable (user may be None for anonymous
+    visitors); private artifacts are restricted to their owner.
+    """
+    if meta.visibility == "public":
+        return True
+    return user is not None and meta.owner_id == user.id
 
 
 def payload(meta, base: str) -> dict:

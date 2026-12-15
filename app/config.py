@@ -57,6 +57,15 @@ class Settings:
     # Members of this group bypass the group check (empty disables).
     admin_group: str = os.environ.get("ADMIN_GROUP", "").strip().lower()
 
+    # --- logout / SSO single-sign-out ---
+    # Sent as post_logout_redirect_uri to the IdP's end_session_endpoint on
+    # logout. Authentik REJECTS post-logout URIs that are not registered on
+    # the OAuth2 provider (advanced setting 'post_logout_redirect_uri'), so
+    # this stays EMPTY by default: the IdP then shows its own post-logout
+    # page. Set it (e.g. https://artifacts.example.com/login) only after
+    # adding the same URI to the Authentik provider's allowed list.
+    post_logout_redirect: str = os.environ.get("POST_LOGOUT_REDIRECT", "").strip()
+
     # Only used in mock mode: groups granted to the dev user.
     mock_groups: list[str] = field(
         default_factory=lambda: [

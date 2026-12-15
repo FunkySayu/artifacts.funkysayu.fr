@@ -7,6 +7,8 @@ jinja2==3.1.5
 itsdangerous==2.2.0
 httpx==0.28.1
 PyJWT[crypto]==2.10.1
+# Direct dependency: encrypted token cookie retention for logout revocation.
+cryptography==51.0.1
 Markdown==3.7
 Pygments==2.19.1
 Pillow==11.1.0

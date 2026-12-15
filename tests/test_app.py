@@ -18,7 +18,10 @@ os.environ.update(
 )
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from urllib.parse import quote_plus
+
 import httpx  # noqa: E402
+from fastapi import Response  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 import app.main as m  # noqa: E402
@@ -86,6 +89,84 @@ r = alice.get("/mock/login?username=alice", follow_redirects=True)
 check("mock login alice", r.status_code == 200 and "Alice" in r.text, r.text[:200])
 r = alice.get("/")
 check("browser index for alice", r.status_code == 200, r.text[:120])
+
+# ---------------------------------------------------------------- public visibility
+# A public artifact must be world-readable: anonymous visitors get the page,
+# raw content and short link without any login. Private artifacts stay behind
+# the auth flow (401 -> /login?next=...).
+r = alice.post("/upload", data={"title": "Public thing", "short_name": "public-thing",
+                                "visibility": "public", "description": ""},
+               files={"file": ("hello.txt", b"hello world", "text/plain")})
+pub_uid = r.headers.get("location", "").split("/a/")[-1]
+check("public artifact created", r.status_code == 302 and bool(pub_uid), str(r.status_code))
+# NB: short_name differs from the MCP-published "private-thing" later in the
+# suite — slugs are globally unique and that one is kept for the permission
+# checks near the end.
+r = alice.post("/upload", data={"title": "Private thing", "short_name": "anon-private",
+                                "visibility": "private"},
+               files={"file": ("secret.txt", b"top secret", "text/plain")})
+pvt_uid = r.headers.get("location", "").split("/a/")[-1]
+check("private artifact created", r.status_code == 302 and bool(pvt_uid), str(r.status_code))
+
+anon = TestClient(m.app, follow_redirects=False)
+r = anon.get(f"/a/{pub_uid}")
+check("anon views public artifact (200, no redirect)",
+      r.status_code == 200 and "Public thing" in r.text,
+      f"{r.status_code} {r.headers.get('location', '')}")
+r = anon.get("/public-thing")
+check("anon views public artifact by slug",
+      r.status_code == 200 and "Public thing" in r.text,
+      f"{r.status_code} {r.headers.get('location', '')}")
+r = anon.get(f"/a/{pub_uid}/raw")
+check("anon fetches public raw (200)", r.status_code == 200 and r.content == b"hello world",
+      f"{r.status_code} {r.content[:40]!r}")
+r = anon.get(f"/a/{pvt_uid}")
+check("anon on private artifact -> /login?next=...",
+      r.status_code == 302 and r.headers.get("location", "").startswith("/login?next="),
+      f"{r.status_code} {r.headers.get('location', '')}")
+check("  ...with next= preserving the artifact path",
+      quote_plus(f"/a/{pvt_uid}") in r.headers.get("location", ""), r.headers.get("location", ""))
+r = anon.get("/anon-private")
+check("anon on private by slug -> /login?next=...",
+      r.status_code == 302 and quote_plus("/anon-private") in r.headers.get("location", ""),
+      f"{r.status_code} {r.headers.get('location', '')}")
+r = anon.get(f"/a/{pub_uid}/raw", headers={"Authorization": "Bearer tok-alice"})
+check("public artifact still served to bearer-carrying anon browser client",
+      r.status_code == 200, f"{r.status_code}")
+r = anon.post(f"/a/{pub_uid}/delete")
+check("anon cannot delete (still login-gated)", r.status_code == 302 and "/login" in r.headers.get("location", ""),
+      f"{r.status_code} {r.headers.get('location', '')}")
+r = anon.get("/")
+check("anon cannot see gallery index (still login-gated)",
+      r.status_code == 302 and "/login" in r.headers.get("location", ""),
+      f"{r.status_code} {r.headers.get('location', '')}")
+# Public page for anonymous visitors shows the sign-in affordance, no delete form.
+r = anon.get(f"/a/{pub_uid}")
+check("public page shows Sign in link for anon", "Sign in" in r.text, r.text[:200])
+check("public page has no Delete form for anon", "/delete" not in r.text, r.text[:200])
+
+# Logged-in but wrong-group users: public artifact views stay readable (the
+# group gate no longer walls off public artifacts), while the gallery index,
+# private artifacts and mutations remain gated. The forbidden login page does
+# not set a session cookie (mirroring the real OIDC callback), so inject the
+# session directly to simulate a wrong-group user who IS signed in.
+wg = TestClient(m.app, follow_redirects=False)
+r = wg.get("/mock/login?username=wguser&groups=other-team")
+check("wrong-group login -> 403", r.status_code == 403, r.text[:120])
+_wg_user = m.store.upsert_user("mock-wguser", "wguser", "wg@local.dev", "Wg", ["other-team"])
+_m_resp = Response()
+m.auth.create_session_cookie(_m_resp, _wg_user)
+wg.cookies.set("ai_artifacts_session", _m_resp.headers["set-cookie"].split("=")[1].split(";")[0])
+r = wg.get(f"/a/{pub_uid}")
+check("wrong-group session CAN view public artifact",
+      r.status_code == 200 and "Public thing" in r.text,
+      f"{r.status_code} {r.headers.get('location', '')}")
+r = wg.get(f"/a/{pvt_uid}")
+check("wrong-group session blocked on private artifact (403)",
+      r.status_code == 403, f"{r.status_code} {r.headers.get('location', '')}")
+r = wg.get("/")
+check("wrong-group session still blocked from gallery index",
+      r.status_code == 403, f"{r.status_code} {r.headers.get('location', '')}")
 # logged in, the removed surfaces still 404 (the session middleware lets them through)
 r = alice.get("/api/artifacts")
 check("old push API removed (404)", r.status_code == 404, r.text[:120])
@@ -359,6 +440,81 @@ async def main():
           f"{r.status_code} {r.headers.get('location')}")
     r = alice.get(f"/a/{uid}")
     check("artifact gone after delete", r.status_code == 404, r.text[:120])
+
+    # ---------------------------------------------------------------- logout
+    # POST /logout clears the session cookie and lands on /login. In mock mode
+    # there is no IdP end_session_endpoint, so the redirect goes straight there.
+    lo = TestClient(m.app, follow_redirects=False)
+    r = lo.get("/mock/login?username=erin", follow_redirects=True)
+    check("mock login erin (for logout test)", r.status_code == 200, r.text[:120])
+    r = lo.get("/")
+    check("erin signed in before logout", r.status_code == 200, r.text[:120])
+    r = lo.post("/logout")
+    check("logout -> redirect to /login", r.status_code == 302 and r.headers.get("location", "").startswith("/login"),
+          f"{r.status_code} {r.headers.get('location', '')}")
+    r = lo.get("/")
+    check("after logout the index is login-gated again", r.status_code == 302 and "/login" in r.headers.get("location", ""),
+          f"{r.status_code} {r.headers.get('location', '')}")
+    r = lo.get(f"/a/{pub_uid}")
+    check("after logout public artifact still readable (anon)", r.status_code == 200, r.text[:120])
+
+    # ---------------------------------------------------------------- logout revocation
+    # With a retained token cookie and an IdP that advertises revocation +
+    # end-session endpoints, POST /logout must (a) revoke both tokens at the
+    # IdP (RFC 7009) and (b) redirect the browser to the IdP's end_session_endpoint
+    # so the SSO session dies too (no silent re-login).
+    _revoked: list[dict] = []
+    _discovery = {
+        "issuer": "https://idp.test/",
+        "authorization_endpoint": "https://idp.test/authorize/",
+        "token_endpoint": "https://idp.test/token/",
+        "userinfo_endpoint": "https://idp.test/userinfo/",
+        "jwks_uri": "https://idp.test/jwks/",
+        "revocation_endpoint": "https://idp.test/revoke/",
+        "end_session_endpoint": "https://idp.test/logout/",
+    }
+
+    def _fake_resp(status, body=None):
+        resp = httpx.Response(status, json=body)
+        resp.request = httpx.Request("GET", "https://idp.test/")
+        return resp
+
+    _orig_async_client = httpx.AsyncClient
+
+    class _FakeIdPClient(_orig_async_client):
+        async def get(self, url, **kw):
+            if url.endswith(".well-known/openid-configuration"):
+                return _fake_resp(200, _discovery)
+            return await super().get(url, **kw)
+
+        async def post(self, url, **kw):
+            if url == "https://idp.test/revoke/":
+                _revoked.append(kw.get("data", {}))
+                return _fake_resp(200, {})
+            return await super().post(url, **kw)
+
+    httpx.AsyncClient = _FakeIdPClient
+    try:
+        rv = TestClient(m.app, follow_redirects=False)
+        rv.get("/mock/login?username=erin", follow_redirects=True)
+        _tok_resp = m.Response()
+        m.auth.store_tokens_cookie(_tok_resp,
+                                   {"access_token": "at-1", "refresh_token": "rt-1", "token_type": "Bearer"})
+        rv.cookies.set("ai_artifacts_tokens",
+                       _tok_resp.headers["set-cookie"].split("=", 1)[1].split(";")[0])
+        r = rv.post("/logout")
+        loc = r.headers.get("location", "")
+        check("logout revokes tokens at the IdP (RFC 7009)",
+              len(_revoked) == 2 and {d.get("token_type_hint") for d in _revoked} == {"access_token", "refresh_token"},
+              str(_revoked))
+        # POST_LOGOUT_REDIRECT is unset by default (Authentik rejects unregistered
+        # post-logout URIs), so the end-session redirect carries no URI param.
+        check("logout redirects to IdP end_session_endpoint",
+              r.status_code == 302 and loc.startswith("https://idp.test/logout/")
+              and "post_logout_redirect_uri=" not in loc,
+              f"{r.status_code} {loc}")
+    finally:
+        httpx.AsyncClient = _orig_async_client
 
     # ---------------------------------------------------------------- permission layer
     # Private artifact: owner can view, non-owner cannot (via /a/{uid} and /<slug>).

@@ -26,7 +26,7 @@
     {% if meta.mime_type == 'text/html' %}
     <a class="btn ghost sm" href="{{ iframe_url }}?scripts=1" target="_blank" rel="noopener" title="Open with JS enabled (less strict sandbox)">Open full</a>
     {% endif %}
-    {% if meta.owner_username == user.username %}
+    {% if user and meta.owner_username == user.username %}
     <form method="post" action="/a/{{ meta.uid }}/delete" class="inline-form" data-confirm="Delete this artifact?">
       <button class="btn danger sm" type="submit">Delete</button>
     </form>

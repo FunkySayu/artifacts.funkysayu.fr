@@ -41,11 +41,20 @@ Browser ──Authentik OIDC──▶ /  gallery     ◀──uid / short-name v
 - **Views**: card grid, filter search, `Mine` / `All` scope, MIME badges, tags,
   owner; per-type renderers — sandboxed HTML iframe (scripts opt-in), rendered
   Markdown, pretty JSON, inline images
-- **Visibility**: `public` (browseable by everyone in the group) or `private`
+- **Visibility**: `public` artifacts are world-readable — anyone with the link
+  (or short name) can view the page, raw content and iframe without an
+  account; `private` artifacts require sign-in and are restricted to their
+  owner. Anonymous visitors hitting a private artifact are redirected to
+  login with a `next=` return path.
+- **Logout**: signing out revokes the user's OAuth tokens at the IdP
+  (RFC 7009) and ends the Authentik session via RP-initiated logout, so the
+  next `/login` is not silently re-authenticated. See `POST_LOGOUT_REDIRECT`
+  in `.env.example` to land back on the app afterwards.
 - **Security**: raw artifacts served from a locked-down CSP sandbox so a
   published HTML report can never read the site's cookies or call its API;
-  signed OAuth state + PKCE; signed session cookies; the service stores no
-  user credentials
+  signed OAuth state + PKCE; signed session cookies; the only credential the
+  service retains is the session's encrypted OAuth token cookie, used solely
+  to revoke tokens on logout
 
 ## Quick start (dev, no Authentik)
 

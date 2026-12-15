@@ -57,8 +57,32 @@ async def healthz():
 # The /.well-known/ OAuth discovery paths (RFC 9728 protected-resource
 # metadata, RFC 8414 authorization-server metadata) must also be reachable
 # unauthenticated: MCP clients fetch them before they have any credentials.
-PUBLIC_PREFIXES = ("/login", "/callback", "/mock/", "/static/", "/healthz", "/favicon", "/mcp",
-                   "/.well-known/")
+# /logout is public too: signing out must work even with an expired or
+# invalid session cookie (otherwise the middleware bounces the POST to
+# /login and the logout route — token revocation + IdP end-session — never
+# runs).
+PUBLIC_PREFIXES = ("/login", "/callback", "/logout", "/mock/", "/static/", "/healthz", "/favicon",
+                   "/mcp", "/.well-known/")
+
+_UID_PATH_RE = re.compile(r"^[a-f0-9]{4,64}$")
+
+
+def _anonymous_viewable(path: str) -> bool:
+    """GET paths the @permission decorator can serve to anonymous visitors.
+
+    These are the artifact-view routes only (/a/{uid}[+/raw|/iframe] and the
+    single-segment short-name catch-all). The middleware lets them through
+    unauthenticated so the decorator can check the artifact's visibility: a
+    PUBLIC artifact renders for anyone; a PRIVATE one raises 401, which the
+    exception handler turns into the /login?next=... redirect. Everything else
+    (gallery index, uploads, deletes, ...) keeps the hard login gate.
+    """
+    parts = [p for p in path.split("/") if p]
+    if len(parts) >= 2 and parts[0] == "a" and _UID_PATH_RE.match(parts[1]):
+        return len(parts) == 2 or (len(parts) == 3 and parts[2] in ("raw", "iframe"))
+    if len(parts) == 1 and parts[0] not in RESERVED_SLUGS and SLUG_RE.match(parts[0].lower()):
+        return True
+    return False
 
 
 @app.middleware("http")
@@ -84,11 +108,25 @@ async def access_control(request: Request, call_next):
 
     user = current_user_or_none(request)
     if user is None:
+        if request.method == "GET" and _anonymous_viewable(path):
+            # Artifact-view route: the decorator decides per visibility
+            # (public renders, private 401 -> /login?next=... redirect).
+            return await call_next(request)
         next_url = path + (f"?{request.url.query}" if request.url.query else "")
-        return RedirectResponse(f"/login?next={next_url}", status_code=302)
+        return RedirectResponse(f"/login?next={quote_plus(next_url)}", status_code=302)
 
     groups = user.groups
     if not auth.is_allowed(groups):
+        # Public artifact views stay world-readable even for session holders
+        # outside the allow-list (the decorator enforces per-artifact privacy;
+        # private artifacts still 403 for them). Everything else is gated.
+        # The session identity IS published on request.state.user so the
+        # permission decorator can attribute ownership (e.g. a wrong-group
+        # user's own private artifact must 403, not 401); the decorator
+        # enforces the group allow-list itself for everything non-public.
+        if request.method == "GET" and _anonymous_viewable(path):
+            request.state.user = user
+            return await call_next(request)
         return templates.TemplateResponse(request, "forbidden.html",
                                           {"user": user, "groups": groups,
                                            "allowed": settings.allowed_groups}, status_code=403)
@@ -108,16 +146,24 @@ def user_required(request: Request) -> User:
 
 @app.get("/login")
 async def login(request: Request, next: str = "/"):
+    # Landing point after an IdP end-session redirect (and the target of every
+    # 401). Drop any stale local session/token cookies FIRST so a visitor who
+    # just signed out is never re-admitted by their old app cookie; the fresh
+    # OIDC flow below then re-establishes a new session if they sign in.
     if settings.auth_mode == "mock":
         target = f"/mock/login?next={quote_plus(next)}"
-        return RedirectResponse(target, status_code=302)
-    if settings.auth_mode == "off":
-        return RedirectResponse(next, status_code=302)
-    try:
-        url, _ = await auth.build_login_redirect(request, next_path=next or "/")
-    except Exception as exc:  # noqa: BLE001
-        return _auth_error_page(request, f"Cannot start login: {exc}", status=500)
-    return RedirectResponse(url, status_code=302)
+        resp = RedirectResponse(target, status_code=302)
+    elif settings.auth_mode == "off":
+        resp = RedirectResponse(next, status_code=302)
+    else:
+        try:
+            url, _ = await auth.build_login_redirect(request, next_path=next or "/")
+        except Exception as exc:  # noqa: BLE001
+            return _auth_error_page(request, f"Cannot start login: {exc}", status=500)
+        resp = RedirectResponse(url, status_code=302)
+    auth.clear_session_cookie(resp)
+    auth.clear_tokens_cookie(resp)
+    return resp
 
 
 @app.get("/callback")
@@ -127,7 +173,8 @@ async def oidc_callback(request: Request, code: str = "", state: str = "",
         return _auth_error_page(request, f"Authentik returned an error: {error} {error_description}", status=401)
     try:
         state_data = auth.parse_state(state)
-        claims = await auth.exchange_code(request, code, state_data["verifier"], state_data["nonce"])
+        claims, token_response = await auth.exchange_code(
+            request, code, state_data["verifier"], state_data["nonce"])
         user, groups = auth.user_from_claims(claims)
     except DiscoveryError as exc:
         return _auth_error_page(request, str(exc), status=401)
@@ -141,14 +188,40 @@ async def oidc_callback(request: Request, code: str = "", state: str = "",
                                            "allowed": settings.allowed_groups}, status_code=403)
     resp = RedirectResponse(state_data.get("next", "/"), status_code=302)
     auth.create_session_cookie(resp, user)
+    # Retain the OAuth tokens (encrypted, HttpOnly) so logout can revoke them
+    # at the IdP (RFC 7009) and end the IdP session. Best-effort: a missing
+    # token response only downgrades logout to local-cookie clearing.
+    auth.store_tokens_cookie(resp, token_response)
     log.info("login ok: %s groups=%s", user.username, groups)
     return resp
 
 
 @app.post("/logout")
 async def logout(request: Request):
+    """Sign out end-to-end:
+
+    1. Revoke the user's retained OAuth tokens at the IdP (RFC 7009) — this
+       kills the access/refresh tokens, including any bearer token issued to
+       MCP clients for the same grant.
+    2. Redirect the browser to the IdP's end_session_endpoint (RP-initiated
+       logout) so Authentik's own session cookie dies too. Without this, a
+       subsequent /login is silently re-authenticated by the still-live IdP
+       session and the user lands back inside the app.
+    3. /login (the post_logout_redirect_uri target) clears the local session
+       and token cookies before starting a fresh flow.
+    """
+    tokens = auth.retained_tokens(request)
+    revoked = await auth.revoke_tokens(tokens)
+    user = getattr(request.state, "user", None)
+    if revoked:
+        log.info("logout: revoked %s (%s)", ",".join(revoked), user.username if user else "?")
+    logout_url = await auth.build_logout_redirect(request)
+    if logout_url:
+        return RedirectResponse(logout_url, status_code=302)
+    # No end_session_endpoint advertised (or discovery failed): local logout only.
     resp = RedirectResponse("/login", status_code=302)
     auth.clear_session_cookie(resp)
+    auth.clear_tokens_cookie(resp)
     return resp
 
 
@@ -230,9 +303,10 @@ def _load_text(meta) -> str | None:
         return None
 
 
-async def _render_view(request: Request, meta, user: User) -> HTMLResponse:
+async def _render_view(request: Request, meta, user: User | None) -> HTMLResponse:
     # Callers are guarded by @permission(Permission.VIEW); this is a
     # defense-in-depth check for any future non-decorated caller.
+    # Anonymous visitors only ever reach here with a public artifact.
     if not art.can_view(meta, user):
         return _auth_error_page(request, "This artifact is private.", status=403)
     raw_url = f"/a/{meta.uid}/raw"
@@ -391,7 +465,10 @@ async def oauth_protected_resource(request: Request):
 @app.exception_handler(HTTPException)
 async def http_exception_handler(request: Request, exc: HTTPException):
     if exc.status_code == 401:
-        return RedirectResponse("/login", status_code=302)
+        # Preserve the requested location so the visitor lands back on the
+        # private artifact after signing in (mirrors the middleware's gate).
+        next_url = request.url.path + (f"?{request.url.query}" if request.url.query else "")
+        return RedirectResponse(f"/login?next={quote_plus(next_url)}", status_code=302)
     return templates.TemplateResponse(request, "error.html",
                                       {"user": getattr(request.state, "user", None),
                                        "title": f"Error {exc.status_code}", "message": exc.detail},
