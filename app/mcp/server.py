@@ -21,7 +21,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.tools.base import Tool
 from mcp.server.fastmcp.utilities.func_metadata import func_metadata
 from mcp.server.transport_security import TransportSecuritySettings
-from pydantic import create_model
+from pydantic import ConfigDict, create_model
 
 from ..identity import IdentityResolver
 from ..store import Store
@@ -119,8 +119,10 @@ def build_mcp_server(store: Store, resolver: IdentityResolver) -> FastMCP:
         # Give the tool a permissive output model so Tool.run()'s
         # convert_result() passes our dict through as structured content
         # (without an output_model the dict would be flattened to text only).
+        # NB: pydantic >= 2.13 rejects a "model_config" *field* name, so the
+        # config is passed via the config= keyword instead.
         tool.fn_metadata.output_model = create_model(
-            f"{name}Output", **{"ok": (bool, ...), "model_config": {"extra": "allow"}}
+            f"{name}Output", __config__=ConfigDict(extra="allow"), **{"ok": (bool, ...)}
         )
         tool.fn_metadata.output_schema = _OUTPUT_SCHEMAS[name]
         mcp._tool_manager._tools[name] = tool

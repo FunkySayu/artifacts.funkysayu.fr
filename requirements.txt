@@ -14,3 +14,11 @@ Pillow==11.1.0
 # 1.12.4 is the last known-good release; 2.x restructured the server modules.
 mcp==1.12.4
 jsonschema==4.26.0
+
+# pydantic is a transitive dep (fastapi/mcp) — pin it so image builds are
+# reproducible. Cap at 2.13.x: pydantic 2.14 removed
+# pydantic._internal._typing_extra.eval_type_backport, which mcp 1.12.4
+# imports at startup (ImportError -> container crash loop).
+pydantic==2.13.3
+pydantic-core==2.46.3
+pydantic-settings==2.16.4
