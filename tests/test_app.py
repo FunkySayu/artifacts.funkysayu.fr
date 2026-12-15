@@ -117,6 +117,8 @@ def test_raw(alice):
     html = upload(alice, HTML, "r.html", "text/html", title="Q3 report")
     csp = raw(html).headers["content-security-policy"]
     assert "sandbox allow-scripts" in csp and "same-origin" not in csp
+    # Wide rendering sources (inline + any https CDN); connect-src stays ungranted (falls back to 'none').
+    assert "script-src 'self' https: 'unsafe-inline'" in csp and "connect-src" not in csp
     assert raw(html, download=True).headers["content-disposition"] == 'attachment; filename="Q3_report.html"'
 
     md = upload(alice, "# Title\n\n[x](https://x.test)", "n.md", "application/octet-stream")
