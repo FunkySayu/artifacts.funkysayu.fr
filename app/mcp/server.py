@@ -32,9 +32,9 @@ log = logging.getLogger("ai-artifacts.mcp.server")
 _MCP_TOOL_META = {
     # Open WebUI renders HTML artifacts as inline MCP Apps; the resource URI is
     # declared per tool via _meta.ui.resourceUri (design doc section 3).
-    "publish_artifact": {"ui": {"visibility": "model"}},
-    "list_artifacts": {"ui": {"visibility": "model"}},
-    "get_artifact": {"ui": {"resourceUri": "ui://artifact", "visibility": "model"}},
+    "publish_artifact": {"ui": {"visibility": ["model"]}},
+    "list_artifacts": {"ui": {"visibility": ["model"]}},
+    "get_artifact": {"ui": {"resourceUri": "ui://artifact", "visibility": ["model"]}},
 }
 
 _MCP_SERVER_INSTRUCTIONS = (
@@ -134,7 +134,7 @@ def build_mcp_server(store: Store, resolver: IdentityResolver) -> FastMCP:
     async def _list_tools_with_meta(_: Any):
         result = await _orig_list_tools(_)
         for tool in result.root.tools:
-            tool.meta = _MCP_TOOL_META.get(tool.name, {"ui": {"visibility": "model"}})
+            tool.meta = _MCP_TOOL_META.get(tool.name, {"ui": {"visibility": ["model"]}})
             if tool.name in _OUTPUT_SCHEMAS:
                 tool.outputSchema = _OUTPUT_SCHEMAS[tool.name]
             # Keep the low-level tool cache consistent (used for input/output
