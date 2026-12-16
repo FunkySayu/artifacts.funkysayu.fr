@@ -78,16 +78,15 @@ def parse_tags(raw: list[str] | str | None) -> list[str]:
     return list(dict.fromkeys(t for t in tags if re.fullmatch(r"[a-z0-9._-]{1,40}", t)))[:20]
 
 
-def publish(user: User, content: bytes, *, filename: str = "", mime_type: str = "", title: str = "",
-            description: str = "", short_name: str = "", tags: list[str] | str | None = None,
-            visibility: str = "public") -> Artifact:
+def _validated(content: bytes, filename: str, mime_type: str, visibility: str, slug: str) -> tuple[str, str]:
+    """Returns (mime, slug). Raises ValueError as today."""
     if not content.strip():
         raise ValueError("Empty artifact.")
     if len(content) > config.MAX_UPLOAD_MB * 1024 * 1024:
         raise ValueError(f"Artifact exceeds the {config.MAX_UPLOAD_MB} MB limit.")
     if visibility not in ("public", "private"):
         raise ValueError("visibility must be 'public' or 'private'.")
-    slug = short_name.strip().lower()
+    slug = slug.strip().lower()
     if slug and not SLUG_RE.fullmatch(slug):
         raise ValueError("short_name must be 4-63 characters: a-z, 0-9, '-' or '_', starting with a letter or digit.")
 
@@ -100,6 +99,57 @@ def publish(user: User, content: bytes, *, filename: str = "", mime_type: str = 
     if mime != sniffed and RASTER & {mime, sniffed}:
         raise ValueError(f"Declared {mime} but the content looks like {sniffed}.")
     validate(content, mime)
+    return mime, slug
+
+
+def publish(user: User, content: bytes, *, filename: str = "", mime_type: str = "", title: str = "",
+            description: str = "", short_name: str = "", tags: list[str] | str | None = None,
+            visibility: str = "private") -> Artifact:
+    mime, slug = _validated(content, filename, mime_type, visibility, short_name)
     return store.create_artifact(
         user, content, ext=EXTENSIONS[mime], mime_type=mime, title=(title or filename or "Untitled artifact")[:200],
         description=description[:2000], short_name=slug or None, tags=parse_tags(tags), visibility=visibility)
+
+
+def update(user: User, artifact: Artifact, *, title: str | None = None, description: str | None = None,
+           tags: list[str] | str | None = None, short_name: str | None = None, visibility: str | None = None,
+           content: bytes | None = None) -> Artifact:
+    """Owner-only metadata update; `content` replaces the blob and creates a new version.
+    A field left None is unchanged; "" clears short_name/description."""
+    if artifact.owner_id != user.id:
+        raise ValueError("Only the owner can update this artifact.")
+    fields = {}
+    if title is not None:
+        fields["title"] = (title or artifact.title)[:200]
+    if description is not None:
+        fields["description"] = description[:2000]
+    if tags is not None:
+        fields["tags"] = parse_tags(tags)
+    if short_name is not None:
+        slug = short_name.strip().lower()
+        if slug and not SLUG_RE.fullmatch(slug):
+            raise ValueError("short_name must be 4-63 characters: a-z, 0-9, '-' or '_', starting with a letter or digit.")
+        fields["short_name"] = slug or None
+    if visibility is not None:
+        if visibility not in ("public", "private"):
+            raise ValueError("visibility must be 'public' or 'private'.")
+        fields["visibility"] = visibility
+    if content is not None:
+        if not content.strip():
+            raise ValueError("Empty artifact.")
+        if len(content) > config.MAX_UPLOAD_MB * 1024 * 1024:
+            raise ValueError(f"Artifact exceeds the {config.MAX_UPLOAD_MB} MB limit.")
+        # Mime stays the artifact's; the content must still be consistent with it.
+        mime = artifact.mime_type
+        sniffed = sniff(content, filename="")
+        if mime != sniffed and RASTER & {mime, sniffed}:
+            raise ValueError(f"Declared {mime} but the content looks like {sniffed}.")
+        validate(content, mime)
+    return store.update_artifact(artifact, fields, content)
+
+
+def remove(user: User, artifact: Artifact) -> None:
+    """Owner-only delete."""
+    if artifact.owner_id != user.id:
+        raise ValueError("Only the owner can delete this artifact.")
+    store.delete_artifact(artifact)

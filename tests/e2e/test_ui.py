@@ -40,7 +40,7 @@ def test_upload(signed_in, base_url):
 
 def test_gallery_filters(signed_in):
     alice, bob = signed_in("alice"), signed_in("bob")
-    upload(alice, "1", Title="walrus public", Short_name="walrus", Tags="arctic")
+    upload(alice, "1", Title="walrus public", Short_name="walrus", Tags="arctic", visibility="public")
     upload(alice, "2", Title="walrus secret", visibility="private")
     upload(bob, "3", Title="walrus from bob")
 
@@ -133,7 +133,7 @@ def test_menu_closes(signed_in):
 
 def test_access(signed_in, new_context):
     alice, bob, anonymous = signed_in("alice"), signed_in("bob"), new_context().new_page()
-    upload(alice, "shared text", Title="Shared", Short_name="shared")
+    upload(alice, "shared text", Title="Shared", Short_name="shared", visibility="public")
 
     for visitor in (bob, anonymous):
         visitor.goto("/shared")
