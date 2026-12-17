@@ -79,7 +79,21 @@ def parse_tags(raw: list[str] | str | None) -> list[str]:
 
 
 def _validated(content: bytes, filename: str, mime_type: str, visibility: str, slug: str) -> tuple[str, str]:
-    """Returns (mime, slug). Raises ValueError as today."""
+    """Check one publish/update payload and normalise it.
+
+    Args:
+        content: The raw bytes of the artifact.
+        filename: Helps sniff the type, may be empty.
+        mime_type: Declared type; empty or octet-stream means detected.
+        visibility: "public" or "private".
+        slug: Requested short name, may be empty.
+
+    Returns:
+        The effective (mime, slug).
+
+    Raises:
+        ValueError: Content is empty, too big, malformed or of an unsupported type.
+    """
     if not content.strip():
         raise ValueError("Empty artifact.")
     if len(content) > config.MAX_UPLOAD_MB * 1024 * 1024:
@@ -105,6 +119,25 @@ def _validated(content: bytes, filename: str, mime_type: str, visibility: str, s
 def publish(user: User, content: bytes, *, filename: str = "", mime_type: str = "", title: str = "",
             description: str = "", short_name: str = "", tags: list[str] | str | None = None,
             visibility: str = "private") -> Artifact:
+    """Store a brand-new artifact owned by `user`, private by default.
+
+    Args:
+        user: The publishing user, who becomes the owner.
+        content: The raw bytes of the artifact.
+        filename: Helps detect the type, e.g. "report.html".
+        mime_type: Detected when empty.
+        title: Defaults to the filename.
+        description: Free text, truncated to 2000 characters.
+        short_name: Optional stable slug; "" means none.
+        tags: List or comma-separated string.
+        visibility: "public" or "private".
+
+    Returns:
+        The created Artifact.
+
+    Raises:
+        ValueError: Invalid payload, or the short name is taken.
+    """
     mime, slug = _validated(content, filename, mime_type, visibility, short_name)
     return store.create_artifact(
         user, content, ext=EXTENSIONS[mime], mime_type=mime, title=(title or filename or "Untitled artifact")[:200],
@@ -114,8 +147,24 @@ def publish(user: User, content: bytes, *, filename: str = "", mime_type: str = 
 def update(user: User, artifact: Artifact, *, title: str | None = None, description: str | None = None,
            tags: list[str] | str | None = None, short_name: str | None = None, visibility: str | None = None,
            content: bytes | None = None) -> Artifact:
-    """Owner-only metadata update; `content` replaces the blob and creates a new version.
-    A field left None is unchanged; "" clears short_name/description."""
+    """Update an artifact's fields; new content snapshots the old blob as a version.
+
+    Args:
+        user: Must be the owner.
+        artifact: The artifact to change.
+        title: None: unchanged.
+        description: None: unchanged; "" clears it.
+        tags: None: unchanged, else list or comma-separated string.
+        short_name: None: unchanged; "" releases the slug.
+        visibility: None: unchanged, else "public" or "private".
+        content: None: file unchanged, else it replaces the blob as a new version.
+
+    Returns:
+        The updated Artifact, re-read from the store.
+
+    Raises:
+        ValueError: Not the owner, invalid content, or the short name is taken.
+    """
     if artifact.owner_id != user.id:
         raise ValueError("Only the owner can update this artifact.")
     fields = {}
@@ -149,7 +198,15 @@ def update(user: User, artifact: Artifact, *, title: str | None = None, descript
 
 
 def remove(user: User, artifact: Artifact) -> None:
-    """Owner-only delete."""
+    """Delete an artifact and its versions, owner-only.
+
+    Args:
+        user: Must be the owner.
+        artifact: The artifact to delete.
+
+    Raises:
+        ValueError: Not the owner.
+    """
     if artifact.owner_id != user.id:
         raise ValueError("Only the owner can delete this artifact.")
     store.delete_artifact(artifact)

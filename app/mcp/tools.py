@@ -42,6 +42,12 @@ def publish_artifact(content: str, ctx: Context, title: str = "", description: s
             4-63 characters among a-z, 0-9, '-', '_', unique; use update_artifact to revise one.
         tags: List or comma-separated string.
         visibility: "private" (default, only you) or "public" (anyone with the link).
+
+    Returns:
+        {"artifact": {...}} with the new artifact's uid, url and short_url.
+
+    Raises:
+        ValueError: Invalid or truncated content, or the short name is taken.
     """
     request = ctx.request_context.request
     if content.startswith("__base64__"):
@@ -60,6 +66,9 @@ def list_artifacts(ctx: Context, query: str = "", limit: int = 100) -> dict[str,
     Args:
         query: Matches titles, tags, uids and short names.
         limit: At most 500.
+
+    Returns:
+        {"count": n, "artifacts": [...]} ordered newest first.
     """
     request = ctx.request_context.request
     found = store.list_artifacts(request.state.user, query, limit=max(1, min(limit, 500)))
@@ -67,17 +76,24 @@ def list_artifacts(ctx: Context, query: str = "", limit: int = 100) -> dict[str,
 
 
 @_tool(resourceUri="ui://artifact")
-def get_artifact(ident: str, ctx: Context, version: int = 0) -> dict[str, Any]:
+def get_artifact(reference: str, ctx: Context, version: int = 0) -> dict[str, Any]:
     """Fetch an artifact's metadata and content. HTML comes back as an inline MCP App.
 
     Args:
-        ident: The artifact uid or short name.
+        reference: The artifact's uid or short name.
         version: 0 (default) for the current content, or 1..versions for an older one.
+
+    Returns:
+        {"artifact": {...}} plus the content as `ui_resource` (HTML), `content` (text)
+        or `content_base64` (images).
+
+    Raises:
+        ValueError: No visible artifact, or that version does not exist.
     """
     request = ctx.request_context.request
-    artifact = store.artifact(ident) or store.artifact_by_slug(ident)
+    artifact = store.artifact(reference) or store.artifact_by_slug(reference)
     if artifact is None or not artifact.visible_to(request.state.user):
-        raise ValueError(f"No artifact matching '{ident}', or it is private.")
+        raise ValueError(f"No artifact matching '{reference}', or it is private.")
     path = store.version_blob(artifact, version) if version else store.blob(artifact)
     if version and path is None:
         raise ValueError(f"Version {version} does not exist; the artifact has {artifact.versions} older versions.")
@@ -94,22 +110,28 @@ def get_artifact(ident: str, ctx: Context, version: int = 0) -> dict[str, Any]:
 
 
 @_tool()
-def update_artifact(ident: str, ctx: Context, title: str | None = None, description: str | None = None,
+def update_artifact(reference: str, ctx: Context, title: str | None = None, description: str | None = None,
                     tags: list[str] | str | None = None, short_name: str | None = None,
                     visibility: str | None = None, content: str | None = None) -> dict[str, Any]:
     """Update your own artifact. New content replaces the file and bumps its version.
 
     Args:
-        ident: The artifact uid or short name.
+        reference: The artifact's uid or short name.
         title: Omitted: unchanged.
         description: Omitted: unchanged; "" clears it.
         tags: List or comma-separated string; "" clears them.
         short_name: Omitted: unchanged; "" releases the slug.
         visibility: "public" or "private"; omitted: unchanged.
         content: New content ('__base64__' prefix for binary), replaces the file as a new version.
+
+    Returns:
+        {"artifact": {...}} of the updated artifact, with its new `version`.
+
+    Raises:
+        ValueError: Not the owner, invalid content, or the short name is taken.
     """
     request = ctx.request_context.request
-    artifact = _owned(ident, request)
+    artifact = _owned(reference, request)
     blob = None
     if content is not None:
         blob = (base64.b64decode(content.removeprefix("__base64__"), validate=True)
@@ -120,23 +142,29 @@ def update_artifact(ident: str, ctx: Context, title: str | None = None, descript
 
 
 @_tool()
-def delete_artifact(ident: str, ctx: Context) -> dict[str, Any]:
+def delete_artifact(reference: str, ctx: Context) -> dict[str, Any]:
     """Permanently delete your own artifact, including its older versions.
 
     Args:
-        ident: The artifact uid or short name.
+        reference: The artifact's uid or short name.
+
+    Returns:
+        {"deleted": uid}.
+
+    Raises:
+        ValueError: Not the owner, or no visible artifact.
     """
     request = ctx.request_context.request
-    artifact = _owned(ident, request)
+    artifact = _owned(reference, request)
     remove(request.state.user, artifact)
     return {"deleted": artifact.uid}
 
 
-def _owned(ident: str, request) -> Artifact:
+def _owned(reference: str, request) -> Artifact:
     """Resolve a uid or slug and require ownership."""
-    artifact = store.artifact(ident) or store.artifact_by_slug(ident)
+    artifact = store.artifact(reference) or store.artifact_by_slug(reference)
     if artifact is None or not artifact.visible_to(request.state.user):
-        raise ValueError(f"No artifact matching '{ident}', or it is private.")
+        raise ValueError(f"No artifact matching '{reference}', or it is private.")
     if artifact.owner_id != request.state.user.id:
         raise ValueError("Only the owner can update or delete this artifact.")
     return artifact

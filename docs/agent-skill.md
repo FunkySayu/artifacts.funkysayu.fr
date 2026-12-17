@@ -17,12 +17,12 @@ description: >
   - `short_name`: optional, a stable slug, 4+ characters among `a-z 0-9 - _`; omit it and the artifact only gets its uid URL.
   - `visibility`: `private` (default, only the user) or `public` (anyone with the link, no account needed).
 - `list_artifacts(query, limit)`: the user's artifacts plus everyone's public ones.
-- `get_artifact(ident)`: by uid or short name. Returns `artifact` plus `ui_resource` (HTML),
+- `get_artifact(reference)`: the artifact's uid or short name. Returns `artifact` plus `ui_resource` (HTML),
   `content` (text) or `content_base64` (images).
-- `update_artifact(ident, title, description, tags, short_name, visibility, content)`: owner-only. New
-  `content` replaces the file and bumps the artifact's version; `get_artifact(ident, version=N)` retrieves
+- `update_artifact(reference, title, description, tags, short_name, visibility, content)`: owner-only. New
+  `content` replaces the file and bumps the artifact's version; `get_artifact(reference, version=N)` retrieves
   older versions. A field left out is unchanged; `short_name: ""` releases the slug.
-- `delete_artifact(ident)`: owner-only, permanent.
+- `delete_artifact(reference)`: owner-only, permanent.
 
 Supported: HTML, Markdown, plain text, JSON, PNG, JPEG, GIF, WebP, SVG. Make HTML self-contained:
 external scripts, styles and fonts are blocked.

@@ -34,9 +34,9 @@ def test_agent_publishes_and_the_user_sees_it(signed_in, idp, call):
     page.goto(url)
     expect(page.get_by_role("heading", level=1)).to_have_text("Agent report")
 
-    assert "From the agent" in call(token, "get_artifact", ident="agent-report").structuredContent["ui_resource"]["html"]
+    assert "From the agent" in call(token, "get_artifact", reference="agent-report").structuredContent["ui_resource"]["html"]
     signed_in("bob")
-    refused = call(idp.issue_token("bob"), "get_artifact", ident="agent-report")
+    refused = call(idp.issue_token("bob"), "get_artifact", reference="agent-report")
     assert refused.isError and "No artifact matching" in refused.content[0].text
 
 

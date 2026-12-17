@@ -271,16 +271,16 @@ def test_mcp_publish_list_get(tool):
     a = tool("publish_artifact", content=HTML, short_name="mcp-html", tags=["a"], visibility="public")["artifact"]
     assert a["owner"] == "alice" and a["short_url"] == "http://testserver/mcp-html"
     assert tool("list_artifacts", query="mcp-html")["artifacts"] == [a]
-    for ident in (a["uid"], "mcp-html"):
-        ui = tool("get_artifact", token="bob", ident=ident)["ui_resource"]
+    for reference in (a["uid"], "mcp-html"):
+        ui = tool("get_artifact", token="bob", reference=reference)["ui_resource"]
         assert (ui["mime_type"], ui["html"]) == ("text/html;profile=mcp-app", HTML)
 
     tool("publish_artifact", content="# note", filename="n.md", short_name="mcp-note", visibility="private")
-    assert tool("get_artifact", ident="mcp-note")["content"] == "# note"
-    assert "No artifact matching" in tool("get_artifact", token="bob", ident="mcp-note")
+    assert tool("get_artifact", reference="mcp-note")["content"] == "# note"
+    assert "No artifact matching" in tool("get_artifact", token="bob", reference="mcp-note")
     encoded = base64.b64encode(PNG).decode()
     png = tool("publish_artifact", content="__base64__" + encoded)["artifact"]
-    assert tool("get_artifact", ident=png["uid"])["content_base64"] == encoded
+    assert tool("get_artifact", reference=png["uid"])["content_base64"] == encoded
 
 
 def test_mcp_errors(tool):
@@ -292,14 +292,14 @@ def test_mcp_update_delete(tool):
     # public, so bob's attempts hit the owner check instead of the visibility check
     a = tool("publish_artifact", content="v1", short_name="ver-test", visibility="public")["artifact"]
     uid = a["uid"]
-    a = tool("update_artifact", ident="ver-test", content="v2", title="Renamed")["artifact"]
+    a = tool("update_artifact", reference="ver-test", content="v2", title="Renamed")["artifact"]
     assert (a["version"], a["versions"], a["title"]) == (2, 1, "Renamed")
-    assert tool("get_artifact", ident="ver-test", version=1)["content"] == "v1"
-    assert tool("get_artifact", ident="ver-test")["content"] == "v2"
-    assert "does not exist" in tool("get_artifact", ident="ver-test", version=9)
-    assert "Only the owner" in tool("update_artifact", token="bob", ident="ver-test")
-    assert "Only the owner" in tool("delete_artifact", token="bob", ident=uid)
-    assert tool("update_artifact", ident=uid, short_name="")["artifact"]["short_url"] is None
-    assert "No artifact matching" in tool("get_artifact", ident="ver-test")
-    assert tool("delete_artifact", ident=uid) == {"deleted": uid}
-    assert "No artifact matching" in tool("get_artifact", ident=uid)
+    assert tool("get_artifact", reference="ver-test", version=1)["content"] == "v1"
+    assert tool("get_artifact", reference="ver-test")["content"] == "v2"
+    assert "does not exist" in tool("get_artifact", reference="ver-test", version=9)
+    assert "Only the owner" in tool("update_artifact", token="bob", reference="ver-test")
+    assert "Only the owner" in tool("delete_artifact", token="bob", reference=uid)
+    assert tool("update_artifact", reference=uid, short_name="")["artifact"]["short_url"] is None
+    assert "No artifact matching" in tool("get_artifact", reference="ver-test")
+    assert tool("delete_artifact", reference=uid) == {"deleted": uid}
+    assert "No artifact matching" in tool("get_artifact", reference=uid)
