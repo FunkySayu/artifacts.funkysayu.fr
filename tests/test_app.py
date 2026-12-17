@@ -68,7 +68,7 @@ def test_healthz_and_static():
 # ---- API
 
 def test_visibility(alice):
-    public, private = upload(alice), upload(alice, visibility="private")
+    public, private = upload(alice, visibility="public"), upload(alice)
     everyone = {"anon": client(), "alice": alice, "bob": client("bob")}
     for suffix in ("", "/raw"):
         def statuses(a):
@@ -81,7 +81,7 @@ def test_visibility(alice):
 
 def test_list(alice):
     secret = upload(alice, title="zebra secret", visibility="private", tags="Ops, #infra")
-    shared = upload(alice, title="zebra shared")
+    shared = upload(alice, title="zebra shared", visibility="public")
     assert secret["tags"] == ["ops", "infra"]
 
     def uids(c, **params):
@@ -92,7 +92,7 @@ def test_list(alice):
 
 
 def test_set_visibility(alice):
-    uid = upload(alice)["uid"]
+    uid = upload(alice, visibility="public")["uid"]
 
     def patch(c, visibility="private"):
         return c.patch(f"/_/artifacts/{uid}", data={"visibility": visibility}).status_code
@@ -262,27 +262,46 @@ def test_mcp_tool_metadata(rpc):
     assert {name: t["_meta"]["ui"] for name, t in tools.items()} == {
         "publish_artifact": {"visibility": ["model"]},
         "list_artifacts": {"visibility": ["model"]},
-        "get_artifact": {"visibility": ["model"], "resourceUri": "ui://artifact"}}
+        "get_artifact": {"visibility": ["model"], "resourceUri": "ui://artifact"},
+        "update_artifact": {"visibility": ["model"]},
+        "delete_artifact": {"visibility": ["model"]}}
     assert all(t["outputSchema"] for t in tools.values())
     assert "ctx" not in tools["publish_artifact"]["inputSchema"]["properties"]
 
 
 def test_mcp_publish_list_get(tool):
-    a = tool("publish_artifact", content=HTML, short_name="mcp-html", tags=["a"])["artifact"]
+    a = tool("publish_artifact", content=HTML, short_name="mcp-html", tags=["a"], visibility="public")["artifact"]
     assert a["owner"] == "alice" and a["short_url"] == "http://testserver/mcp-html"
     assert tool("list_artifacts", query="mcp-html")["artifacts"] == [a]
-    for ident in (a["uid"], "mcp-html"):
-        ui = tool("get_artifact", token="bob", ident=ident)["ui_resource"]
+    for reference in (a["uid"], "mcp-html"):
+        ui = tool("get_artifact", token="bob", reference=reference)["ui_resource"]
         assert (ui["mime_type"], ui["html"]) == ("text/html;profile=mcp-app", HTML)
 
     tool("publish_artifact", content="# note", filename="n.md", short_name="mcp-note", visibility="private")
-    assert tool("get_artifact", ident="mcp-note")["content"] == "# note"
-    assert "No artifact matching" in tool("get_artifact", token="bob", ident="mcp-note")
+    assert tool("get_artifact", reference="mcp-note")["content"] == "# note"
+    assert "No artifact matching" in tool("get_artifact", token="bob", reference="mcp-note")
     encoded = base64.b64encode(PNG).decode()
     png = tool("publish_artifact", content="__base64__" + encoded)["artifact"]
-    assert tool("get_artifact", ident=png["uid"])["content_base64"] == encoded
+    assert tool("get_artifact", reference=png["uid"])["content_base64"] == encoded
 
 
 def test_mcp_errors(tool):
     assert "short_name must be" in tool("publish_artifact", content="x", short_name="abc")
     assert "base64" in tool("publish_artifact", content="__base64__!").lower()
+
+
+def test_mcp_update_delete(tool):
+    # public, so bob's attempts hit the owner check instead of the visibility check
+    a = tool("publish_artifact", content="v1", short_name="ver-test", visibility="public")["artifact"]
+    uid = a["uid"]
+    a = tool("update_artifact", reference="ver-test", content="v2", title="Renamed")["artifact"]
+    assert (a["version"], a["versions"], a["title"]) == (2, 1, "Renamed")
+    assert tool("get_artifact", reference="ver-test", version=1)["content"] == "v1"
+    assert tool("get_artifact", reference="ver-test")["content"] == "v2"
+    assert "does not exist" in tool("get_artifact", reference="ver-test", version=9)
+    assert "Only the owner" in tool("update_artifact", token="bob", reference="ver-test")
+    assert "Only the owner" in tool("delete_artifact", token="bob", reference=uid)
+    assert tool("update_artifact", reference=uid, short_name="")["artifact"]["short_url"] is None
+    assert "No artifact matching" in tool("get_artifact", reference="ver-test")
+    assert tool("delete_artifact", reference=uid) == {"deleted": uid}
+    assert "No artifact matching" in tool("get_artifact", reference=uid)

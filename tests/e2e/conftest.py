@@ -76,7 +76,7 @@ def upload(page: Page, content: str, filename="a.txt", mime="text/plain", **fiel
     return page.url
 
 
-def fill_upload(page: Page, content: str, filename="a.txt", mime="text/plain", visibility="public", **fields):
+def fill_upload(page: Page, content: str, filename="a.txt", mime="text/plain", visibility="private", **fields):
     dialog = page.get_by_role("dialog")
     dialog.get_by_label("File").set_input_files({"name": filename, "mimeType": mime, "buffer": content.encode()})
     for label, value in fields.items():

@@ -72,7 +72,8 @@ def test_back_button_after_logout_shows_nothing(signed_in, unpublished):
 
 
 def test_anonymous_user_can_view_a_public_artifact(page, signed_in):
-    url = upload(signed_in("alice"), "for everyone", Title="Published plan", Short_name="published-plan")
+    url = upload(signed_in("alice"), "for everyone", Title="Published plan", Short_name="published-plan",
+                 visibility="public")
     for address in (url, "/published-plan"):
         page.goto(address)
         expect(page.get_by_role("heading", level=1)).to_have_text("Published plan")

@@ -40,7 +40,7 @@ def list_artifacts(request: Request, q: str = "", mine: bool = False, user: User
 
 @router.post("", status_code=201)
 def upload(request: Request, file: UploadFile = File(), title: str = Form(""), short_name: str = Form(""),
-           tags: str = Form(""), description: str = Form(""), visibility: str = Form("public"),
+           tags: str = Form(""), description: str = Form(""), visibility: str = Form("private"),
            user: User = Depends(require_user)):
     try:
         artifact = publish(user, file.file.read(), filename=file.filename or "", mime_type=file.content_type or "",
