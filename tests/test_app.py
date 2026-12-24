@@ -1,6 +1,7 @@
 import base64
 import os
 import tempfile
+from pathlib import Path
 
 os.environ |= {"AUTH_MODE": "mock", "SECRET_KEY": "test", "DATA_DIR": tempfile.mkdtemp(),
                "BASE_URL": "", "AUTHENTIK_ISSUER": "https://idp.test"}
@@ -264,9 +265,26 @@ def test_mcp_tool_metadata(rpc):
         "list_artifacts": {"visibility": ["model"]},
         "get_artifact": {"visibility": ["model"], "resourceUri": "ui://artifact"},
         "update_artifact": {"visibility": ["model"]},
-        "delete_artifact": {"visibility": ["model"]}}
+        "delete_artifact": {"visibility": ["model"]},
+        "create_comment": {"visibility": ["app"]}}
     assert all(t["outputSchema"] for t in tools.values())
     assert "ctx" not in tools["publish_artifact"]["inputSchema"]["properties"]
+    # comments are created by the document app, never by the model
+    assert tools["create_comment"]["inputSchema"]["required"] == ["reference", "quote", "comment"]
+
+
+def test_mcp_resource_is_the_document_app(rpc):
+    listed = rpc("resources/list").json()["result"]["resources"]
+    assert [(r["uri"], r["mimeType"]) for r in listed] == [("ui://artifact", "text/html;profile=mcp-app")]
+    assert listed[0]["_meta"] == {"ui": {"csp": {}}}
+    read = rpc("resources/read", {"uri": "ui://artifact"}).json()["result"]
+    assert read["contents"][0]["uri"] == "ui://artifact"
+    assert read["contents"][0]["mimeType"] == "text/html;profile=mcp-app"
+    assert read["contents"][0]["_meta"] == {"ui": {"csp": {}}}
+    assert read["contents"][0]["text"] == (Path("app/static/app.html")).read_text("utf-8")
+    assert len(read["contents"][0]["text"].encode()) < 5 * 1024 * 1024
+    assert rpc("resources/read", {"uri": "ui://missing"}).status_code == 200
+    assert "error" in rpc("resources/read", {"uri": "ui://missing"}).json()
 
 
 def test_mcp_publish_list_get(tool):
@@ -274,15 +292,28 @@ def test_mcp_publish_list_get(tool):
     assert a["owner"] == "alice" and a["short_url"] == "http://testserver/mcp-html"
     assert tool("list_artifacts", query="mcp-html")["artifacts"] == [a]
     for reference in (a["uid"], "mcp-html"):
-        ui = tool("get_artifact", token="bob", reference=reference)["ui_resource"]
-        assert (ui["mime_type"], ui["html"]) == ("text/html;profile=mcp-app", HTML)
+        result = tool("get_artifact", token="bob", reference=reference)
+        assert result["artifact"] == a
+        assert result["document"] == {"kind": "html", "html": HTML, "size_bytes": len(HTML), "truncated": False}
+        assert (result["comments"], result["selectable"]) == ([], True)
 
     tool("publish_artifact", content="# note", filename="n.md", short_name="mcp-note", visibility="private")
-    assert tool("get_artifact", reference="mcp-note")["content"] == "# note"
+    note = tool("get_artifact", reference="mcp-note")
+    assert note["document"]["kind"] == "markdown"
+    assert note["document"]["source"] == "# note"
+    assert '<h1 id="note">note</h1>' in note["document"]["html"]
+    assert note["selectable"] is True
     assert "No artifact matching" in tool("get_artifact", token="bob", reference="mcp-note")
     encoded = base64.b64encode(PNG).decode()
     png = tool("publish_artifact", content="__base64__" + encoded)["artifact"]
-    assert tool("get_artifact", reference=png["uid"])["content_base64"] == encoded
+    image = tool("get_artifact", reference=png["uid"])
+    assert image["document"]["kind"] == "image"
+    assert image["document"]["data_url"] == "data:image/png;base64," + encoded
+    assert image["selectable"] is False
+    plain = tool("publish_artifact", content="plain é", filename="a.txt")["artifact"]
+    assert tool("get_artifact", reference=plain["uid"])["document"]["text"] == "plain é"
+    data = tool("publish_artifact", content='{"a":1}', filename="a.json")["artifact"]
+    assert tool("get_artifact", reference=data["uid"])["document"]["text"] == '{\n  "a": 1\n}'
 
 
 def test_mcp_errors(tool):
@@ -296,8 +327,8 @@ def test_mcp_update_delete(tool):
     uid = a["uid"]
     a = tool("update_artifact", reference="ver-test", content="v2", title="Renamed")["artifact"]
     assert (a["version"], a["versions"], a["title"]) == (2, 1, "Renamed")
-    assert tool("get_artifact", reference="ver-test", version=1)["content"] == "v1"
-    assert tool("get_artifact", reference="ver-test")["content"] == "v2"
+    assert tool("get_artifact", reference="ver-test", version=1)["document"]["text"] == "v1"
+    assert tool("get_artifact", reference="ver-test")["document"]["text"] == "v2"
     assert "does not exist" in tool("get_artifact", reference="ver-test", version=9)
     assert "Only the owner" in tool("update_artifact", token="bob", reference="ver-test")
     assert "Only the owner" in tool("delete_artifact", token="bob", reference=uid)
@@ -305,3 +336,46 @@ def test_mcp_update_delete(tool):
     assert "No artifact matching" in tool("get_artifact", reference="ver-test")
     assert tool("delete_artifact", reference=uid) == {"deleted": uid}
     assert "No artifact matching" in tool("get_artifact", reference=uid)
+
+
+def test_oversized_documents_are_truncated(tool, monkeypatch):
+    monkeypatch.setattr(config, "MCP_APP_MAX_BYTES", 16)
+    a = tool("publish_artifact", content="x" * 17, filename="a.txt")["artifact"]
+    result = tool("get_artifact", reference=a["uid"])
+    assert result["document"] == {"kind": "text", "size_bytes": 17, "truncated": True}
+    assert result["selectable"] is False
+
+
+def test_comments(tool, alice):
+    a = tool("publish_artifact", content="# Report\n\nRevenue grew 12%", filename="r.md",
+             short_name="comment-test", visibility="public")["artifact"]
+    saved = tool("create_comment", token="bob", reference="comment-test",
+                 quote=" Revenue grew 12% ", comment=" Cite the dashboard. ")
+    comment = saved["comment"]
+    assert {k: comment[k] for k in ("version", "author", "quote", "body")} == {
+        "version": 1, "author": "bob", "quote": "Revenue grew 12%", "body": "Cite the dashboard."}
+    assert saved["comments"] == [comment]
+    assert tool("get_artifact", reference="comment-test")["comments"] == [comment]
+    assert client().get(f"/_/artifacts/{a['uid']}/comments").json() == [comment]  # anonymous, public
+    assert tool("create_comment", token="alice", reference=a["uid"], quote="Revenue",
+                comment="Look again", version=1)["comment"]["version"] == 1
+    assert len(tool("get_artifact", reference=a["uid"])["comments"]) == 2
+
+    assert "empty" in tool("create_comment", reference=a["uid"], quote=" ", comment="x")
+    assert "empty" in tool("create_comment", reference=a["uid"], quote="x", comment="")
+    assert "exceeds" in tool("create_comment", reference=a["uid"], quote="x" * 4001, comment="x")
+    assert "exceeds" in tool("create_comment", reference=a["uid"], quote="x", comment="x" * 4001)
+    assert "versions 1..1" in tool("create_comment", reference=a["uid"], quote="x", comment="y", version=2)
+    assert "No artifact matching" in tool("create_comment", token="bob", reference="hidden", quote="x", comment="y")
+
+    tool("update_artifact", reference=a["uid"], content="# Report\n\nRevenue grew 12%\n\nEdited")
+    assert [c["version"] for c in tool("get_artifact", reference=a["uid"])["comments"]] == [1, 1]
+    assert tool("create_comment", reference=a["uid"], quote="Edited", comment="seen")["comment"]["version"] == 2
+    assert tool("get_artifact", reference=a["uid"], version=1)["comments"]  # history stays on the artifact
+    assert len(client("bob").get(f"/_/artifacts/{a['uid']}/comments").json()) == 3
+
+    tool("update_artifact", reference=a["uid"], visibility="private")
+    assert client("bob").get(f"/_/artifacts/{a['uid']}/comments").status_code == 403
+    assert "No artifact matching" in tool("create_comment", token="bob", reference=a["uid"], quote="x", comment="y")
+    assert tool("delete_artifact", reference=a["uid"]) == {"deleted": a["uid"]}
+    assert client().get(f"/_/artifacts/{a['uid']}/comments").status_code == 404

@@ -1,21 +1,19 @@
 """/_/artifacts"""
 
-import json
 import re
-from pathlib import Path
+from dataclasses import asdict
 from typing import Literal
 
-import markdown
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, Response
 
 from ..artifacts import EXTENSIONS, publish
 from ..auth import require_user, session_user
 from ..config import base_url
+from ..render import markdown_document, pretty_json
 from ..store import Artifact, User, store
 
 router = APIRouter(prefix="/artifacts")
-MARKDOWN_CSS = (Path(__file__).parent / "markdown.css").read_text("utf-8")
 
 
 def visible(uid: str, user: User | None = Depends(session_user)) -> Artifact:
@@ -66,6 +64,11 @@ def delete(artifact: Artifact = Depends(owned)):
     store.delete_artifact(artifact)
 
 
+@router.get("/{uid}/comments")
+def comments(artifact: Artifact = Depends(visible)):
+    return [asdict(c) for c in store.list_comments(artifact)]
+
+
 @router.get("/{uid}/raw")
 def raw(artifact: Artifact = Depends(visible), download: bool = False, render: bool = False):
     """The stored bytes; `render` turns Markdown into HTML and indents JSON."""
@@ -80,12 +83,9 @@ def raw(artifact: Artifact = Depends(visible), download: bool = False, render: b
     headers = {"Content-Security-Policy": csp, "X-Robots-Tag": "noindex"}
     path, mime = store.blob(artifact), artifact.mime_type
     if render and mime == "text/markdown":
-        html = markdown.markdown(path.read_text("utf-8"), extensions=["fenced_code", "tables", "toc", "nl2br"])
-        html = html.replace('<a href="http', '<a target="_blank" href="http')
-        return HTMLResponse(f"<!doctype html><style>{MARKDOWN_CSS}</style>{html}", headers=headers)
+        return HTMLResponse(markdown_document(path.read_text("utf-8")), headers=headers)
     if render and mime == "application/json":
-        pretty = json.dumps(json.loads(path.read_bytes()), indent=2, ensure_ascii=False)
-        return Response(pretty, media_type="text/plain", headers=headers)
+        return Response(pretty_json(path.read_bytes()), media_type="text/plain", headers=headers)
     name = re.sub(r"[^\w.-]+", "_", artifact.title).removesuffix(f".{EXTENSIONS[mime]}")
     return FileResponse(path, media_type=mime, headers=headers, filename=f"{name}.{EXTENSIONS[mime]}",
                         content_disposition_type="attachment" if download else "inline")

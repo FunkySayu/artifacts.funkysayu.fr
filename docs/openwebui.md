@@ -31,10 +31,33 @@ Don't add the connector to a model's default tools: the first use redirects to s
 
 Each user signs in to the gallery from a browser once, then connects the tools from a chat.
 
+## 4. Document app and comments
+
+`get_artifact` renders the document inline as an MCP app served from the `ui://artifact`
+resource. The app shows HTML, Markdown, plain text and JSON artifacts with their comments; the
+reader selects a passage, clicks the floating comment button, writes a comment, and the app
+asks Open WebUI to send the quote and comment as the next chat message so the model can revise
+the artifact.
+
+- Comment creation goes through the app-only `create_comment` tool, hidden from the model. Open
+  WebUI asks for confirmation on the tool call and again on the chat message.
+- If the chat message is declined, the comment stays saved in the gallery and the app offers a
+  retry.
+- Images and documents over 5 MB are read-only in the app and link to the gallery viewer.
+- Comments are listed under the artifact in the gallery viewer; the REST API serves them at
+  `/_/artifacts/<uid>/comments` under the artifact's visibility rule.
+- The app runs in an opaque origin: external images in HTML artifacts are blocked unless the
+  resource declares resource domains. Inline scripts and styles still run, and artifact HTML
+  stays inside a nested sandboxed frame.
+
 ## Troubleshooting
 
 - **401**: missing or expired token. Reconnect the connector.
 - **403 Unknown user**: they never signed in to the gallery.
 - **Every token is rejected**: tokens are checked against the gallery provider's userinfo endpoint; point
   `AUTHENTIK_USERINFO_URL` at the MCP provider's instead.
-- **HTML doesn't render inline**: it must be under 5 MB.
+- **The document app shows an error**: the connector must serve `ui://artifact`. Check that
+  `/mcp` answers `resources/read` for that URI and that the connector was reconnected after an
+  upgrade, so Open WebUI sees the resource.
+- **`get_artifact` renders as plain text**: the client does not support MCP apps; documents are
+  still readable in the JSON tool result and in the gallery viewer.
