@@ -52,10 +52,22 @@ CREATE TABLE IF NOT EXISTS versions (
     created_at  REAL NOT NULL,
     PRIMARY KEY (artifact_id, version)
 );
+CREATE TABLE IF NOT EXISTS comments (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    artifact_id INTEGER NOT NULL REFERENCES artifacts(id),
+    version     INTEGER NOT NULL,
+    author_id   INTEGER NOT NULL REFERENCES users(id),
+    quote       TEXT NOT NULL,
+    body        TEXT NOT NULL,
+    created_at  REAL NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_artifacts_owner ON artifacts(owner_id);
 CREATE INDEX IF NOT EXISTS idx_artifacts_created ON artifacts(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_comments_artifact ON comments(artifact_id, version);
 """
 SELECT = "SELECT a.*, u.username AS owner FROM artifacts a JOIN users u ON u.id = a.owner_id"
+COMMENT_SELECT = ("SELECT c.id, c.version, u.username AS author, c.quote, c.body, c.created_at"
+                  " FROM comments c JOIN users u ON u.id = c.author_id")
 
 
 @dataclass
@@ -63,6 +75,16 @@ class User:
     id: int
     username: str
     display_name: str | None
+
+
+@dataclass
+class Comment:
+    id: int
+    version: int
+    author: str
+    quote: str
+    body: str
+    created_at: float
 
 
 @dataclass
@@ -271,6 +293,23 @@ class Store:
                 " AND version = ?", (artifact.uid, version)).fetchone()
         return self.dir / row["blob_path"] if row else None
 
+    def add_comment(self, artifact: Artifact, author: User, version: int, quote: str, body: str) -> Comment:
+        now = time.time()
+        with self._db() as db:
+            comment_id = db.execute(
+                "INSERT INTO comments (artifact_id, version, author_id, quote, body, created_at)"
+                " VALUES ((SELECT id FROM artifacts WHERE uid = ?), ?, ?, ?, ?, ?)",
+                (artifact.uid, version, author.id, quote, body, now)).lastrowid
+            row = db.execute(f"{COMMENT_SELECT} WHERE c.id = ?", (comment_id,)).fetchone()
+        return _load(Comment, row)
+
+    def list_comments(self, artifact: Artifact) -> list[Comment]:
+        with self._db() as db:
+            rows = db.execute(
+                f"{COMMENT_SELECT} WHERE c.artifact_id = (SELECT id FROM artifacts WHERE uid = ?)"
+                " ORDER BY c.created_at, c.id", (artifact.uid,)).fetchall()
+        return [_load(Comment, row) for row in rows]
+
     def delete_artifact(self, artifact: Artifact) -> None:
         with self._db() as db:
             row = db.execute("SELECT id FROM artifacts WHERE uid = ?", (artifact.uid,)).fetchone()
@@ -279,10 +318,16 @@ class Store:
             db.execute("DELETE FROM artifacts WHERE uid = ?", (artifact.uid,))
             if row:
                 db.execute("DELETE FROM versions WHERE artifact_id = ?", (row["id"],))
+                db.execute("DELETE FROM comments WHERE artifact_id = ?", (row["id"],))
             # Identical uploads share one blob; archived snapshots too.
             for path in {artifact.blob_path, *(snapshots or ())}:
                 if not db.execute("SELECT 1 FROM artifacts WHERE blob_path = ?", (path,)).fetchone():
                     (self.dir / path).unlink(missing_ok=True)
+
+    def delete_comments(self, artifact: Artifact) -> None:
+        with self._db() as db:
+            db.execute("DELETE FROM comments WHERE artifact_id = (SELECT id FROM artifacts WHERE uid = ?)",
+                       (artifact.uid,))
 
 
 store = Store(config.DATA_DIR)

@@ -17,12 +17,16 @@ description: >
   - `short_name`: optional, a stable slug, 4+ characters among `a-z 0-9 - _`; omit it and the artifact only gets its uid URL.
   - `visibility`: `private` (default, only the user) or `public` (anyone with the link, no account needed).
 - `list_artifacts(query, limit)`: the user's artifacts plus everyone's public ones.
-- `get_artifact(reference)`: the artifact's uid or short name. Returns `artifact` plus `ui_resource` (HTML),
-  `content` (text) or `content_base64` (images).
+- `get_artifact(reference, version)`: the artifact's uid or short name. Returns `artifact` plus `document`
+  (rendered content, `kind`, `truncated` when over 5 MB), `comments` and `selectable`. In Open WebUI it
+  opens as a document app where readers select a passage and comment. A message quoting a comment
+  means the reader wants the artifact revised with `update_artifact`, while earlier comments persist
+  across versions. The app saves comments through an app-only `create_comment` tool that the model
+  cannot call.
 - `update_artifact(reference, title, description, tags, short_name, visibility, content)`: owner-only. New
   `content` replaces the file and bumps the artifact's version; `get_artifact(reference, version=N)` retrieves
   older versions. A field left out is unchanged; `short_name: ""` releases the slug.
-- `delete_artifact(reference)`: owner-only, permanent.
+- `delete_artifact(reference)`: owner-only, permanent; removes the artifact's comments too.
 
 Supported: HTML, Markdown, plain text, JSON, PNG, JPEG, GIF, WebP, SVG. Make HTML self-contained:
 external scripts, styles and fonts are blocked.

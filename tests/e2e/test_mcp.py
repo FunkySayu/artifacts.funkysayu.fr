@@ -34,10 +34,50 @@ def test_agent_publishes_and_the_user_sees_it(signed_in, idp, call):
     page.goto(url)
     expect(page.get_by_role("heading", level=1)).to_have_text("Agent report")
 
-    assert "From the agent" in call(token, "get_artifact", reference="agent-report").structuredContent["ui_resource"]["html"]
+    result = call(token, "get_artifact", reference="agent-report")
+    assert result.structuredContent["document"]["kind"] == "html"
+    assert "From the agent" in result.structuredContent["document"]["html"]
+    assert result.structuredContent["selectable"] is True
     signed_in("bob")
     refused = call(idp.issue_token("bob"), "get_artifact", reference="agent-report")
     assert refused.isError and "No artifact matching" in refused.content[0].text
+
+
+def test_the_document_app_resource_is_served(base_url, idp, signed_in):
+    token = idp.issue_token("alice")
+    signed_in("alice")
+
+    async def run():
+        async with (httpx.AsyncClient(headers={"Authorization": f"Bearer {token}"}) as http,
+                    streamable_http_client(f"{base_url}/mcp", http_client=http) as (read, write, *_),
+                    ClientSession(read, write) as session):
+            await session.initialize()
+            return await session.list_resources(), await session.read_resource("ui://artifact")
+
+    with ThreadPoolExecutor(1) as pool:
+        listed, read = pool.submit(asyncio.run, run()).result()
+    assert [(str(r.uri), r.mimeType) for r in listed.resources] == [("ui://artifact", "text/html;profile=mcp-app")]
+    content = read.contents[0]
+    assert (str(content.uri), content.mimeType) == ("ui://artifact", "text/html;profile=mcp-app")
+    assert content.meta == {"ui": {"csp": {}}}
+    assert "ui/initialize" in content.text and "create_comment" in content.text
+    assert len(content.text.encode()) < 5 * 1024 * 1024
+
+
+def test_a_comment_reaches_the_gallery_viewer(signed_in, idp, call):
+    page, token = signed_in("alice"), idp.issue_token("alice")
+    artifact = call(token, "publish_artifact", content="# Quarterly review\n\nRevenue grew 12%", filename="review.md",
+                    title="Quarterly review", short_name="review", visibility="public").structuredContent["artifact"]
+    saved = call(token, "create_comment", reference="review", quote="Revenue grew 12%",
+                 comment="Cite the finance dashboard.").structuredContent
+    comment = saved["comment"]
+    assert (comment["version"], comment["author"], comment["body"]) == (1, "alice", "Cite the finance dashboard.")
+    assert call(token, "get_artifact", reference=artifact["uid"]).structuredContent["comments"] == [comment]
+    page.goto(artifact["url"])
+    expect(page.locator("#comments-title")).to_have_text("Comments (1)")
+    expect(page.locator("#comments-list")).to_contain_text("Cite the finance dashboard.")
+    expect(page.locator("#comments-list")).to_contain_text("Revenue grew 12%")
+    expect(page.frame_locator("iframe").locator("h1")).to_have_text("Quarterly review")
 
 
 def test_tokens(base_url, idp, signed_in):
